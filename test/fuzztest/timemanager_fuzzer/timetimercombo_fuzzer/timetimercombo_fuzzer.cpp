@@ -52,12 +52,12 @@ public:
     ~FuzzTimerInfo() override = default;
 
     void OnTrigger() override {}
-    void SetType(const int &_type) override { type = _type; }
-    void SetRepeat(bool _repeat) override { repeat = _repeat; }
-    void SetInterval(const uint64_t &_interval) override { interval = _interval; }
-    void SetWantAgent(std::shared_ptr<AbilityRuntime::WantAgent::WantAgent> _wantAgent) override
+    void SetType(const int &timerType) override { type = timerType; }
+    void SetRepeat(bool isRepeat) override { repeat = isRepeat; }
+    void SetInterval(const uint64_t &timerInterval) override { interval = timerInterval; }
+    void SetWantAgent(std::shared_ptr<AbilityRuntime::WantAgent::WantAgent> agent) override
     {
-        wantAgent = _wantAgent;
+        wantAgent = agent;
     }
 };
 } // namespace MiscServices
