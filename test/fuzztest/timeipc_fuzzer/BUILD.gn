@@ -15,14 +15,14 @@
 import("//build/config/features.gni")
 import("//build/ohos.gni")
 import("//build/test.gni")
-import("../../../../time.gni")
+import("../../../time.gni")
 
 ##############################fuzztest##########################################
 ohos_fuzztest("TimeIpcFuzzTest") {
   module_out_path = "time_service/time"
 
   fuzz_config_file =
-      "${time_root_path}/test/fuzztest/timeservice_fuzzer/timeipc_fuzzer"
+      "${time_root_path}/test/fuzztest/timeipc_fuzzer"
 
   configs = [ "${time_service_path}:time_service_gen_config" ]
 
@@ -47,7 +47,7 @@ ohos_fuzztest("TimeIpcFuzzTest") {
   ]
 
   sources = [
-    "../common/time_service_fuzz_utils.cpp",
+    "../timeservice_fuzzer/common/time_service_fuzz_utils.cpp",
     "timeipc_fuzzer.cpp",
   ]
 
