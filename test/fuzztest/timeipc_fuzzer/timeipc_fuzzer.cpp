@@ -80,7 +80,7 @@ bool FuzzIpcSetTimeZone(FuzzedDataProvider &provider)
     std::vector<uint8_t> buffer = provider.ConsumeBytes<uint8_t>(provider.remaining_bytes());
     if (buffer.size() >= THRESHOLD) {
         TimeServiceFuzzUtils::OnRemoteRequestTest(
-            static_cast<uint32_t>(ITimeServiceIpcCode::COMMAND_SET_TIMEZONE),
+            static_cast<uint32_t>(ITimeServiceIpcCode::COMMAND_SET_TIME_ZONE),
             buffer.data(), buffer.size());
     }
     return true;
@@ -91,7 +91,7 @@ bool FuzzIpcGetTimeZone(FuzzedDataProvider &provider)
     std::vector<uint8_t> buffer = provider.ConsumeBytes<uint8_t>(provider.remaining_bytes());
     if (buffer.size() >= THRESHOLD) {
         TimeServiceFuzzUtils::OnRemoteRequestTest(
-            static_cast<uint32_t>(ITimeServiceIpcCode::COMMAND_GET_TIMEZONE),
+            static_cast<uint32_t>(ITimeServiceIpcCode::COMMAND_GET_TIME_ZONE),
             buffer.data(), buffer.size());
     }
     return true;
