@@ -141,7 +141,7 @@ bool FuzzResetAllProxyAfterAdjust(FuzzedDataProvider &provider)
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     if (data == nullptr) {
-        return FUZZ_SUCCESS;
+        return OHOS::FUZZ_SUCCESS;
     }
 
     FuzzedDataProvider provider(data, size);
@@ -152,5 +152,5 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     OHOS::FuzzSetAdjustPolicyWithRandomMap(provider);
     OHOS::FuzzSetAdjustPolicyEdgeCases(provider);
     OHOS::FuzzResetAllProxyAfterAdjust(provider);
-    return FUZZ_SUCCESS;
+    return OHOS::FUZZ_SUCCESS;
 }

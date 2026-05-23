@@ -230,7 +230,7 @@ bool FuzzTimerDisposable(FuzzedDataProvider &provider)
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     if (data == nullptr) {
-        return FUZZ_SUCCESS;
+        return OHOS::FUZZ_SUCCESS;
     }
 
     FuzzedDataProvider provider(data, size);
@@ -242,5 +242,5 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     OHOS::FuzzTimerDoubleDestroy(provider);
     OHOS::FuzzTimerRepeatStartStop(provider);
     OHOS::FuzzTimerDisposable(provider);
-    return FUZZ_SUCCESS;
+    return OHOS::FUZZ_SUCCESS;
 }
