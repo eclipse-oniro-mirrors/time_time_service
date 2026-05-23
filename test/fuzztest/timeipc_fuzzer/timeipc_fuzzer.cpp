@@ -218,12 +218,12 @@ bool FuzzIpcInvalidCode(FuzzedDataProvider &provider)
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     if (size < OHOS::THRESHOLD) {
-        return FUZZ_SUCCESS;
+        return OHOS::FUZZ_SUCCESS;
     }
 
     FuzzedDataProvider provider(data, size);
 
-    uint8_t testCase = provider.ConsumeIntegral<uint8_t>() % TEST_CASE_COUNT;
+    uint8_t testCase = provider.ConsumeIntegral<uint8_t>() % OHOS::TEST_CASE_COUNT;
     switch (testCase) {
         case OHOS::FUZZ_SET_TIME: OHOS::FuzzIpcSetTime(provider); break;
         case OHOS::FUZZ_SET_AUTO_TIME: OHOS::FuzzIpcSetAutoTime(provider); break;
@@ -241,5 +241,5 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         case OHOS::FUZZ_INVALID_CODE: OHOS::FuzzIpcInvalidCode(provider); break;
         default: break;
     }
-    return FUZZ_SUCCESS;
+    return OHOS::FUZZ_SUCCESS;
 }
