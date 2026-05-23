@@ -475,9 +475,12 @@ HWTEST_F(TimerLockOptimizerTest, RecalcLockForBundle_006, TestSize.Level1)
 
     usleep(100000); // Sleep 0.1s
 
-    // Remove 10s lock by bundle match, 1s lock remains
+    // Remove 10s lock by bundle match (start ability type), 1s lock remains
+    // Since removed entry has non-empty bundleName, extra 1s lock duration is added
     lockOptimizer_->RecalcLockForBundle("com.test.app1");
-    EXPECT_EQ(lockOptimizer_->timerLockExpireTime_.load(), smallLockExpireTime);
+    int64_t currentBootTime = TimeUtils::GetBootTimeNs().time_since_epoch().count();
+    EXPECT_GT(lockOptimizer_->timerLockExpireTime_.load(), smallLockExpireTime);
+    EXPECT_LE(lockOptimizer_->timerLockExpireTime_.load(), currentBootTime + defaultDuration);
 }
 
 /**
@@ -512,8 +515,8 @@ HWTEST_F(TimerLockOptimizerTest, RecalcLockForBundle_007, TestSize.Level1)
 
     sleep(2); // Sleep 2s, 1s lock expired
 
-    // Remove 10s lock by bundle match, 1s lock also expired -> lockInfos_ empty
-    // lastRemovedBundleEmpty = false, add new 1s lock
+    // Remove 10s lock by bundle match (start ability type), 1s lock also expired -> lockInfos_ empty
+    // Since removed entry has non-empty bundleName, extra 1s lock duration is added
     lockOptimizer_->RecalcLockForBundle("com.test.app1");
     EXPECT_EQ(lockOptimizer_->lockInfos_.size(), 0u);
 
@@ -522,6 +525,32 @@ HWTEST_F(TimerLockOptimizerTest, RecalcLockForBundle_007, TestSize.Level1)
     int64_t currentBootTime = TimeUtils::GetBootTimeNs().time_since_epoch().count();
     EXPECT_GE(lockOptimizer_->timerLockExpireTime_.load(), currentBootTime); // >= 0s
     EXPECT_LE(lockOptimizer_->timerLockExpireTime_.load(), currentBootTime + defaultDuration); // <= 1s
+}
+
+/**
+ * @tc.name: RecalcLockForBundle_008
+ * @tc.desc: Test RecalcLockForBundle when lockTime < 0
+ * @tc.type: FUNC
+ * @tc.level: Level1
+ */
+HWTEST_F(TimerLockOptimizerTest, RecalcLockForBundle_008, TestSize.Level1)
+{
+    int64_t bootTime = TimeUtils::GetBootTimeNs().time_since_epoch().count();
+    int64_t presetExpireTime = bootTime - TimerManager::GetDefaultRunningLockDuration(); // 1s
+
+    lockOptimizer_->lockInfos_.clear();
+    TimerLockOptimizer::TimerLockInfo info;
+    info.timerId = 1;
+    info.wantBundleName = "";
+    info.lockExpireTime = presetExpireTime;
+
+    lockOptimizer_->lockInfos_.push_back(info);
+    lockOptimizer_->timerLockExpireTime_.store(presetExpireTime);
+    timerManager_->lockExpiredTime_.store(0);
+
+    // Remove non-matching bundleName, nothing removed
+    lockOptimizer_->RecalcLockForBundle("com.test.app2");
+    EXPECT_EQ(lockOptimizer_->timerLockExpireTime_.load(), presetExpireTime);
 }
 
 // =============================================================================
