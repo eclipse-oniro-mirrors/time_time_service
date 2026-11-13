@@ -47,7 +47,8 @@ void StatisticReporter(int32_t size, std::shared_ptr<TimerInfo> timer)
     std::string timerName = timer->name;
     int32_t type = timer->type;
     int64_t triggerTime = timer->whenElapsed.time_since_epoch().count();
-    auto interval = static_cast<uint64_t>(timer->repeatInterval.count());
+    // INTERVAL is defined as INT32 in hisysevent.yaml; intervals in ms fit int32 in practice.
+    auto interval = static_cast<int32_t>(timer->repeatInterval.count());
     struct HiSysEventParam params[] = {
         {"CALLER_PID",             HISYSEVENT_INT32,  {.i32 = callerPid},                                    0},
         {"CALLER_UID",             HISYSEVENT_INT32,  {.i32 = callerUid},                                    0},
@@ -56,7 +57,7 @@ void StatisticReporter(int32_t size, std::shared_ptr<TimerInfo> timer)
         {"TIMER_SIZE",             HISYSEVENT_INT32,  {.i32 = size},                                         0},
         {"TIMER_TYPE",             HISYSEVENT_INT32,  {.i32 = type},                                         0},
         {"TRIGGER_TIME",           HISYSEVENT_INT64,  {.i64 = triggerTime},                                  0},
-        {"INTERVAL",               HISYSEVENT_UINT64, {.ui64 = interval},                                    0}
+        {"INTERVAL",               HISYSEVENT_INT32,  {.i32 = interval},                                     0}
     };
     int ret = OH_HiSysEvent_Write("TIME", "MISC_TIME_STATISTIC_REPORT", HISYSEVENT_STATISTIC, params,
         sizeof(params)/sizeof(params[0]));
@@ -70,6 +71,11 @@ void StatisticReporter(int32_t size, std::shared_ptr<TimerInfo> timer)
 void TimeBehaviorReport(ReportEventCode eventCode, const std::string &originTime, const std::string &newTime,
     int64_t ntpTime)
 {
+    // Security/behavior audit event (BEHAVIOR_TIME). ORIGINAL_TIME/SET_TIME/NTP_TIME/CALLER_UID
+    // are intentional audit fields: time changes are security-relevant (can break TLS/token
+    // validity, see S-08) and must be attributable with before/after values. HiSysEvent has
+    // its own access control (READ_HILOG_EVENT / hiview authorization), stricter than HiLog,
+    // so this is not a plaintext log leak. Do not privatize or drop these fields.
     std::string bundleOrProcessName = GetBundleOrProcessName();
     struct HiSysEventParam params[] = {
         {"EVENT_CODE",    HISYSEVENT_INT32,  {.i32 = eventCode},                                    0},
@@ -91,6 +97,8 @@ void TimeBehaviorReport(ReportEventCode eventCode, const std::string &originTime
 void TimeBehaviorReport(ReportEventCode eventCode, const std::string &originTime, const std::string &newTime,
     int64_t ntpTime, const std::string &bundleName)
 {
+    // Security/behavior audit event (BEHAVIOR_TIME). See the other TimeBehaviorReport overload
+    // above: ORIGINAL_TIME/SET_TIME are intentional audit fields under HiSysEvent access control.
     struct HiSysEventParam params[] = {
         {"EVENT_CODE",    HISYSEVENT_INT32,  {.i32 = eventCode},                           0},
         {"CALLER_UID",    HISYSEVENT_INT32,  {.i32 = 0},                                   0},
@@ -139,10 +147,10 @@ void TimerCountStaticReporter(int count, int (&uidArr)[COUNT_REPORT_ARRAY_LENGTH
     int (&createTimerCountArr)[COUNT_REPORT_ARRAY_LENGTH], int (&startTimerCountArr)[COUNT_REPORT_ARRAY_LENGTH])
 {
     struct HiSysEventParam params[] = {
-        {"TIMER_NUM",     HISYSEVENT_INT32,       {.i32 = count},                 0},
-        {"TOP_UID",       HISYSEVENT_INT32_ARRAY, {.array = uidArr},              COUNT_REPORT_ARRAY_LENGTH},
-        {"TOP_NUM",       HISYSEVENT_INT32_ARRAY, {.array = createTimerCountArr}, COUNT_REPORT_ARRAY_LENGTH},
-        {"TOP_STRAT_NUM", HISYSEVENT_INT32_ARRAY, {.array = startTimerCountArr},  COUNT_REPORT_ARRAY_LENGTH}
+        {"TIMER_NUM",       HISYSEVENT_INT32,       {.i32 = count},                 0},
+        {"TOP_UID",         HISYSEVENT_INT32_ARRAY, {.array = uidArr},              COUNT_REPORT_ARRAY_LENGTH},
+        {"TOP_NUM",         HISYSEVENT_INT32_ARRAY, {.array = createTimerCountArr}, COUNT_REPORT_ARRAY_LENGTH},
+        {"TOP_STRATED_NUM", HISYSEVENT_INT32_ARRAY, {.array = startTimerCountArr},  COUNT_REPORT_ARRAY_LENGTH}
     };
     int ret = OH_HiSysEvent_Write("TIME", "ALARM_COUNT", HISYSEVENT_STATISTIC,
         params, sizeof(params)/sizeof(params[0]));
@@ -177,6 +185,19 @@ void TimeServiceFaultReporter(ReportEventCode eventCode, int errCode, int uid, c
         TIME_HILOGE(TIME_MODULE_SERVICE, "TimeServiceFaultReporter failed! eventCode:%{public}d errorcode:%{public}d"
             "callname:%{public}s", eventCode, errCode, bundleOrProcessName.c_str());
     }
+}
+
+void TimerDatabaseOverBaselineReporter(const TimerDbSizeInfo &sizeInfo, int32_t recordCount,
+    const std::string &topAppInfo)
+{
+    std::string extraInfo = "dbSize=" + std::to_string(sizeInfo.dbSize) +
+                            ",shmSize=" + std::to_string(sizeInfo.shmSize) +
+                            ",walSize=" + std::to_string(sizeInfo.walSize) +
+                            ",totalSize=" + std::to_string(sizeInfo.GetTotalSize()) +
+                            ",recordCount=" + std::to_string(recordCount) +
+                            ",topAppInfo=" + topAppInfo;
+    TimeServiceFaultReporter(TIMER_DATABASE_OVER_BASELINE_REPORT, 0, 0,
+        "timer_database_monitor", extraInfo);
 }
 } // namespace MiscServices
 } // namespace OHOS

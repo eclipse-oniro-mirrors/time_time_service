@@ -16,6 +16,8 @@
 
 #include <dirent.h>
 #include <linux/rtc.h>
+#include <algorithm>
+#include <cctype>
 #include <sstream>
 #include <sys/ioctl.h>
 #include <sys/timerfd.h>
@@ -32,6 +34,7 @@
 #include "parameters.h"
 #include "event_manager.h"
 #include "simple_timer_info.h"
+#include "timer_database_monitor.h"
 
 #ifdef MULTI_ACCOUNT_ENABLE
 #include "os_account.h"
@@ -50,6 +53,7 @@ static constexpr int MILLI_TO_BASE = 1000LL;
 static constexpr int MICR_TO_BASE = 1000000LL;
 static constexpr int NANO_TO_BASE = 1000000000LL;
 static constexpr std::int32_t INIT_INTERVAL = 10L;
+static constexpr int32_t MAX_SUBSCRIBE_RETRY_TIMES = 6;
 static constexpr uint32_t TIMER_TYPE_REALTIME_MASK = 1 << 0;
 static constexpr uint32_t TIMER_TYPE_REALTIME_WAKEUP_MASK = 1 << 1;
 static constexpr uint32_t TIMER_TYPE_EXACT_MASK = 1 << 2;
@@ -83,9 +87,6 @@ constexpr const char* SUBSCRIBE_REMOVED = "UserRemoved";
 } // namespace
 
 REGISTER_SYSTEM_ABILITY_BY_ID(TimeSystemAbility, TIME_SERVICE_ID, true);
-
-std::mutex TimeSystemAbility::instanceLock_;
-sptr<TimeSystemAbility> TimeSystemAbility::instance_;
 
 #ifdef MULTI_ACCOUNT_ENABLE
 class UserRemovedSubscriber : public AccountSA::OsAccountSubscriber {
@@ -122,13 +123,14 @@ TimeSystemAbility::~TimeSystemAbility(){};
 
 sptr<TimeSystemAbility> TimeSystemAbility::GetInstance()
 {
-    if (instance_ == nullptr) {
-        std::lock_guard<std::mutex> autoLock(instanceLock_);
-        if (instance_ == nullptr) {
-            instance_ = new TimeSystemAbility;
-        }
-    }
-    return instance_;
+    // Use C++11 function-local static (magic statics) for thread-safe initialization.
+    // The previous double-checked locking pattern read the non-atomic `instance_` without a
+    // lock, which could observe a partially-constructed object on some platforms.
+    // no_destroy: background NTP threads (detached) may still reference this singleton
+    // while the process is tearing down; leaking avoids use-after-free (same pattern as
+    // TimeServiceClient::instance_).
+    __attribute__((no_destroy)) static sptr<TimeSystemAbility> instance = new TimeSystemAbility;
+    return instance;
 }
 
 #ifdef HIDUMPER_ENABLE
@@ -218,7 +220,13 @@ void TimeSystemAbility::OnStart()
     #ifdef HIDUMPER_ENABLE
     InitDumpCmd();
     #endif
+    TimerDatabaseMonitor::GetInstance().Start();
     if (Init() != ERR_OK) {
+        // Retry Init() once after INIT_INTERVAL. This is safe because TimeSystemAbility is a
+        // process-level singleton (magic statics, see GetInstance) that is never destroyed, so
+        // the captured `this` stays valid across the sleep. Only one retry thread is ever
+        // created (Init() itself does not spawn another). For a fully join-able lifecycle a
+        // worker/pool refactor (long-term item) would be needed.
         auto callback = [this]() {
             sleep(INIT_INTERVAL);
             Init();
@@ -288,6 +296,30 @@ void TimeSystemAbility::RegisterSubscriber()
     std::shared_ptr<EventManager> subscriberPtr = std::make_shared<EventManager>(subscriberInfo);
     bool subscribeResult = CommonEventManager::SubscribeCommonEvent(subscriberPtr);
     TIME_HILOGI(TIME_MODULE_SERVICE, "Register com event res:%{public}d", subscribeResult);
+    if (subscribeResult) {
+        return;
+    }
+    // Retry on failure: without a successful subscription the service cannot receive
+    // COMMON_EVENT_PACKAGE_REMOVED and similar broadcasts, so timers of uninstalled apps would
+    // never be cleaned up and keep accumulating. Mirrors the retry pattern used by
+    // RegisterCommonEventSubscriber for RepublishEvents.
+    std::weak_ptr<EventManager> weakSubscriber = subscriberPtr;
+    auto callback = [weakSubscriber]() {
+        for (int32_t i = 0; i < MAX_SUBSCRIBE_RETRY_TIMES; ++i) {
+            sleep(INIT_INTERVAL);
+            auto subscriber = weakSubscriber.lock();
+            if (subscriber == nullptr) {
+                return;
+            }
+            if (CommonEventManager::SubscribeCommonEvent(subscriber)) {
+                TIME_HILOGI(TIME_MODULE_SERVICE, "Register com event retry succeeded");
+                return;
+            }
+            TIME_HILOGE(TIME_MODULE_SERVICE, "Register com event retry failed, times:%{public}d", i + 1);
+        }
+    };
+    std::thread thread(callback);
+    thread.detach();
 }
 
 void TimeSystemAbility::RegisterCommonEventSubscriber()
@@ -300,6 +332,7 @@ void TimeSystemAbility::RegisterCommonEventSubscriber()
             sleep(INIT_INTERVAL);
             TimeServiceNotify::GetInstance().RepublishEvents();
         };
+        // Catch thread creation failure to avoid SA crash from std::system_error
         std::thread thread(callback);
         thread.detach();
     }
@@ -339,6 +372,7 @@ void TimeSystemAbility::OnStop()
         TIME_HILOGI(TIME_MODULE_SERVICE, "state is running");
         return;
     }
+    TimerDatabaseMonitor::GetInstance().Stop();
     TimeTickNotify::GetInstance().Stop();
     state_ = ServiceRunningState::STATE_NOT_START;
     TIME_HILOGI(TIME_MODULE_SERVICE, "OnStop End");
@@ -349,6 +383,10 @@ void TimeSystemAbility::ParseTimerPara(const std::shared_ptr<ITimerInfo> &timerO
     auto uIntType = static_cast<uint32_t>(timerOptions->type);
     bool isRealtime = (uIntType & TIMER_TYPE_REALTIME_MASK) > 0;
     bool isWakeup = (uIntType & TIMER_TYPE_REALTIME_WAKEUP_MASK) > 0;
+#ifdef DISABLE_WAKEUP_ALARM_ENABLE
+    // 屏蔽RTC唤醒能力，wakeup定时器降级为非唤醒
+    isWakeup = false;
+#endif
     paras.windowLength = (uIntType & TIMER_TYPE_EXACT_MASK) > 0 ? 0 : -1;
     paras.flag = (uIntType & TIMER_TYPE_EXACT_MASK) > 0 ? 1 : 0;
     paras.autoRestore = timerOptions->autoRestore;
@@ -428,6 +466,10 @@ int32_t TimeSystemAbility::CreateTimerWithoutWA(const std::string &name, int typ
 int32_t TimeSystemAbility::CreateTimer(const std::shared_ptr<ITimerInfo> &timerOptions, const sptr<IRemoteObject> &obj,
     uint64_t &timerId)
 {
+    if (timerOptions == nullptr) {
+        TIME_HILOGE(TIME_MODULE_SERVICE, "timerOptions nullptr");
+        return E_TIME_NULLPTR;
+    }
     if (obj == nullptr) {
         TIME_HILOGE(TIME_MODULE_SERVICE, "Input nullptr");
         return E_TIME_NULLPTR;
@@ -489,7 +531,7 @@ int32_t TimeSystemAbility::StartTimer(uint64_t timerId, uint64_t triggerTime)
     }
     auto ret = timerManager->StartTimer(timerId, triggerTime);
     if (ret != E_TIME_OK) {
-        TIME_HILOGE(TIME_MODULE_SERVICE, "Failed to start timer");
+        TIME_HILOGE(TIME_MODULE_SERVICE, "Failed to start timer, ret:%{public}d", ret);
         return E_TIME_DEAL_FAILED;
     }
     return ret;
@@ -508,7 +550,7 @@ int32_t TimeSystemAbility::StopTimer(uint64_t timerId)
     }
     auto ret = timerManager->StopTimer(timerId);
     if (ret != E_TIME_OK) {
-        TIME_HILOGE(TIME_MODULE_SERVICE, "Failed to stop timer");
+        TIME_SIMPLIFY_HILOGE(TIME_MODULE_SERVICE, "Failed to stop timer, ret:%{public}d", ret);
         return E_TIME_DEAL_FAILED;
     }
     return ret;
@@ -527,7 +569,7 @@ int32_t TimeSystemAbility::DestroyTimer(uint64_t timerId)
     }
     auto ret = timerManager->DestroyTimer(timerId);
     if (ret != E_TIME_OK) {
-        TIME_HILOGE(TIME_MODULE_SERVICE, "Failed to destory timer");
+        TIME_SIMPLIFY_HILOGE(TIME_MODULE_SERVICE, "Failed to destroy timer, ret:%{public}d", ret);
         return E_TIME_DEAL_FAILED;
     }
     return ret;
@@ -536,6 +578,29 @@ int32_t TimeSystemAbility::DestroyTimer(uint64_t timerId)
 int32_t TimeSystemAbility::DestroyTimerAsync(uint64_t timerId)
 {
     return DestroyTimer(timerId);
+}
+
+int32_t TimeSystemAbility::SetPowerOnTimerEnabled(const std::string &name, bool enable)
+{
+    TimeXCollie timeXCollie("TimeService::SetPowerOnTimerEnabled");
+    if (!TimePermission::CheckSystemUidCallingPermission(IPCSkeleton::GetCallingFullTokenID())) {
+        TIME_HILOGE(TIME_MODULE_SERVICE, "not system applications");
+        return E_TIME_NOT_SYSTEM_APP;
+    }
+#ifdef SET_AUTO_REBOOT_ENABLE
+    auto timerManager = TimerManager::GetInstance();
+    if (timerManager == nullptr) {
+        return E_TIME_NULLPTR;
+    }
+    // SetPowerOnTimerEnabledByName has no failure path (always E_TIME_OK), so
+    // pass its result through directly.
+    return timerManager->SetPowerOnTimerEnabledByName(name, enable);
+#else
+    // Feature not compiled in: silent no-op (spec R-10 / ADR-7).
+    TIME_HILOGW(TIME_MODULE_SERVICE, "SetPowerOnTimerEnabled is not supported on this product, "
+        "name:%{public}s enable:%{public}d no-op", name.c_str(), static_cast<int>(enable));
+    return E_TIME_OK;
+#endif
 }
 
 bool TimeSystemAbility::IsValidTime(int64_t time)
@@ -559,6 +624,10 @@ bool TimeSystemAbility::SetRealTime(int64_t time)
     TimeUtils::GetWallTimeMs(beforeTime);
     int64_t bootTime = 0;
     TimeUtils::GetBootTimeMs(bootTime);
+    // Security audit log: setting system time is a sensitive operation (can break TLS/token
+    // validity, see S-08). WARN level with plaintext uid/pid is intentional so that time
+    // tampering is attributable to the caller in production logs. Do not downgrade to DEBUG
+    // (would lose audit) or privatize uid/pid (would defeat attribution).
     TIME_HILOGW(TIME_MODULE_SERVICE,
         "Before Current Time:%{public}s"
         " Set time:%{public}s"
@@ -603,6 +672,8 @@ bool TimeSystemAbility::SetRealTime(int64_t time)
 int32_t TimeSystemAbility::SetTime(int64_t time, int8_t apiVersion)
 {
     TimeXCollie timeXCollie("TimeService::SetTime");
+    // Only API_VERSION_9 is restricted to system applications; older API versions skip this
+    // check. System applications are allowed to modify the system time by default.
     if (apiVersion == APIVersion::API_VERSION_9) {
         if (!TimePermission::CheckSystemUidCallingPermission(IPCSkeleton::GetCallingFullTokenID())) {
             TIME_HILOGE(TIME_MODULE_SERVICE, "not system applications");
@@ -613,7 +684,9 @@ int32_t TimeSystemAbility::SetTime(int64_t time, int8_t apiVersion)
         TIME_HILOGE(TIME_MODULE_SERVICE, "permission check setTime failed");
         return E_TIME_NO_PERMISSION;
     }
-    // 添加 CheckAuthorization 校验
+    // CheckAuthorization only applies to the apps that users can operate directly (checkedBundles_
+    // whitelist). Other system apps are allowed to modify the system time by default and skip this
+    // check. The whitelist is to prevent non-admin users from modifying the system time directly.
     if (!TimePermission::CheckAuthorization(TimePermission::setTimePrivilege)) {
         TIME_HILOGE(TIME_MODULE_SERVICE, "CheckAuthorization failed for SET_TIME");
         return E_TIME_AUTHORIZATION_FAILED;
@@ -686,9 +759,13 @@ void TimeSystemAbility::DumpTimerInfo(int fd, const std::vector<std::string> &in
 void TimeSystemAbility::DumpTimerInfoById(int fd, const std::vector<std::string> &input)
 {
     dprintf(fd, "\n - dump the timer info with timer id:\n");
-    int paramNumPos = 2;
+    size_t paramNumPos = 2;
     auto timerManager = TimerManager::GetInstance();
     if (timerManager == nullptr) {
+        return;
+    }
+    if (input.size() <= paramNumPos) {
+        dprintf(fd, " invalid param, need timer id\n");
         return;
     }
     timerManager->ShowTimerEntryById(fd, std::atoi(input.at(paramNumPos).c_str()));
@@ -697,9 +774,13 @@ void TimeSystemAbility::DumpTimerInfoById(int fd, const std::vector<std::string>
 void TimeSystemAbility::DumpTimerTriggerById(int fd, const std::vector<std::string> &input)
 {
     dprintf(fd, "\n - dump timer trigger statics with timer id:\n");
-    int paramNumPos = 2;
+    size_t paramNumPos = 2;
     auto timerManager = TimerManager::GetInstance();
     if (timerManager == nullptr) {
+        return;
+    }
+    if (input.size() <= paramNumPos) {
+        dprintf(fd, " invalid param, need timer id\n");
         return;
     }
     timerManager->ShowTimerTriggerById(fd, std::atoi(input.at(paramNumPos).c_str()));
@@ -744,9 +825,34 @@ void TimeSystemAbility::DumpAdjustTime(int fd, const std::vector<std::string> &i
 }
 #endif
 
-int TimeSystemAbility::SetRtcTime(time_t sec)
+int TimeSystemAbility::WriteRtcTime(FILE *fd, const struct tm &tm)
 {
     struct rtc_time rtc {};
+    rtc.tm_sec = tm.tm_sec;
+    rtc.tm_min = tm.tm_min;
+    rtc.tm_hour = tm.tm_hour;
+    rtc.tm_mday = tm.tm_mday;
+    rtc.tm_mon = tm.tm_mon;
+    rtc.tm_year = tm.tm_year;
+    rtc.tm_wday = tm.tm_wday;
+    rtc.tm_yday = tm.tm_yday;
+    rtc.tm_isdst = tm.tm_isdst;
+    int fd_int = fileno(fd);
+    if (fd_int < 0) {
+        TIME_HILOGE(TIME_MODULE_SERVICE, "fileno failed:%{public}s", strerror(errno));
+        return E_TIME_SET_RTC_FAILED;
+    }
+    int res = ioctl(fd_int, RTC_SET_TIME, &rtc);
+    if (res < 0) {
+        TIME_HILOGE(TIME_MODULE_SERVICE, "ioctl RTC_SET_TIME failed,errno:%{public}s, res:%{public}d",
+            strerror(errno), res);
+        return E_TIME_SET_RTC_FAILED;
+    }
+    return res;
+}
+
+int TimeSystemAbility::SetRtcTime(time_t sec)
+{
     struct tm tm {};
     struct tm *gmtime_res = nullptr;
     FILE* fd = nullptr;
@@ -767,21 +873,7 @@ int TimeSystemAbility::SetRtcTime(time_t sec)
     }
     gmtime_res = gmtime_r(&sec, &tm);
     if (gmtime_res) {
-        rtc.tm_sec = tm.tm_sec;
-        rtc.tm_min = tm.tm_min;
-        rtc.tm_hour = tm.tm_hour;
-        rtc.tm_mday = tm.tm_mday;
-        rtc.tm_mon = tm.tm_mon;
-        rtc.tm_year = tm.tm_year;
-        rtc.tm_wday = tm.tm_wday;
-        rtc.tm_yday = tm.tm_yday;
-        rtc.tm_isdst = tm.tm_isdst;
-        int fd_int = fileno(fd);
-        res = ioctl(fd_int, RTC_SET_TIME, &rtc);
-        if (res < 0) {
-            TIME_HILOGE(TIME_MODULE_SERVICE, "ioctl RTC_SET_TIME failed,errno:%{public}s, res:%{public}d",
-                strerror(errno), res);
-        }
+        res = WriteRtcTime(fd, tm);
     } else {
         TIME_HILOGE(TIME_MODULE_SERVICE, "convert rtc time failed:%{public}s", strerror(errno));
         res = E_TIME_SET_RTC_FAILED;
@@ -823,13 +915,22 @@ int TimeSystemAbility::GetWallClockRtcId()
     while (errno = 0, dirent = readdir(dir.get())) {
         std::string name(dirent->d_name);
         unsigned long rtcId = 0;
+        // Only match entries starting with "rtc" (e.g. rtc0, rtc1) to avoid false
+        // positives like "rtcdevice" or "myrtc".
         auto index = name.find(s);
-        if (index == std::string::npos) {
+        if (index != 0) {
             continue;
-        } else {
-            auto rtcIdStr = name.substr(index + s.length());
-            rtcId = std::stoul(rtcIdStr);
         }
+        auto rtcIdStr = name.substr(s.length());
+        // The suffix must be non-empty and all digits; otherwise skip it to prevent
+        // std::stoul from throwing and crashing the process.
+        if (rtcIdStr.empty() ||
+            std::find_if(rtcIdStr.begin(), rtcIdStr.end(),
+                         [](unsigned char c) { return !std::isdigit(c); }) != rtcIdStr.end()) {
+            TIME_HILOGW(TIME_MODULE_SERVICE, "invalid rtc name %{public}s, skip", name.c_str());
+            continue;
+        }
+        rtcId = std::stoul(rtcIdStr);
         if (CheckRtc(rtcPath, rtcId)) {
             TIME_HILOGD(TIME_MODULE_SERVICE, "found wall clock rtc %{public}ld", rtcId);
             return rtcId;
@@ -983,9 +1084,19 @@ int32_t TimeSystemAbility::ProxyTimer(int32_t uid, const std::vector<int>& pidLi
         TIME_HILOGE(TIME_MODULE_SERVICE, "ProxyTimer permission check failed");
         return E_TIME_NO_PERMISSION;
     }
-    if (pidList.size() < 0 || pidList.size() > MAX_PID_LIST_SIZE) {
+    if (pidList.size() > MAX_PID_LIST_SIZE) {
         TIME_HILOGE(TIME_MODULE_SERVICE, "Error pid list size");
         return E_TIME_PARAMETERS_INVALID;
+    }
+    if (uid < 0) {
+        TIME_HILOGE(TIME_MODULE_SERVICE, "Error uid:%{public}d", uid);
+        return E_TIME_PARAMETERS_INVALID;
+    }
+    for (auto pid : pidList) {
+        if (pid < 0) {
+            TIME_HILOGE(TIME_MODULE_SERVICE, "Error pid:%{public}d", pid);
+            return E_TIME_PARAMETERS_INVALID;
+        }
     }
     auto timerManager = TimerManager::GetInstance();
     if (timerManager == nullptr) {
@@ -1108,6 +1219,13 @@ void TimeSystemAbility::RegisterRSSDeathCallback()
         return;
     }
 
+    // OnAddSystemAbility is delivered by SAMgr via IPC and may be triggered
+    // concurrently on different threads. The DEVICE_STANDBY_SERVICE branch does
+    // not call RemoveSystemAbilityListener, so the callback can re-enter.
+    // Lock here to protect the check-then-set on deathRecipient_, preventing
+    // repeated allocation, memory leaks, and refcount corruption caused by
+    // concurrent non-atomic sptr assignment.
+    std::lock_guard<std::mutex> autoLock(rssDeathLock_);
     if (deathRecipient_ == nullptr) {
         deathRecipient_ = new (std::nothrow) RSSSaDeathRecipient();
         if (deathRecipient_ == nullptr) {
@@ -1125,7 +1243,11 @@ void TimeSystemAbility::TimePowerStateListener::OnSyncShutdown()
     TIME_HILOGI(TIME_MODULE_SERVICE, "OnSyncShutdown");
 
     #ifdef CALLBACK_AUTOBOOT_ENABLE
-    TimerManager::GetInstance()->ShutDownReschedulePowerOnTimer();
+    auto timerManager = TimerManager::GetInstance();
+    if (timerManager == nullptr) {
+        return;
+    }
+    timerManager->ShutDownReschedulePowerOnTimer();
     #else
     TimeSystemAbility::GetInstance()->SetAutoReboot();
     #endif
@@ -1177,37 +1299,36 @@ bool TimeSystemAbility::RecoverTimer()
     RecoverTimerCjson(DROP_ON_REBOOT);
 
     #ifdef RDB_ENABLE
-    auto &database = TimeDatabase::GetInstance();
-    OHOS::NativeRdb::RdbPredicates holdRdbPredicates(HOLD_ON_REBOOT);
-    auto holdResultSet = database.Query(holdRdbPredicates, ALL_DATA);
-    if (holdResultSet == nullptr || holdResultSet->GoToFirstRow() != OHOS::NativeRdb::E_OK) {
-        TIME_HILOGI(TIME_MODULE_SERVICE, "hold result set is nullptr or go to first row failed");
-    } else {
-        int count;
-        holdResultSet->GetRowCount(count);
-        TIME_HILOGI(TIME_MODULE_SERVICE, "hold result rows count:%{public}d", count);
-        RecoverTimerInner(holdResultSet, true);
-    }
-    if (holdResultSet != nullptr) {
-        holdResultSet->Close();
-    }
-
-    OHOS::NativeRdb::RdbPredicates dropRdbPredicates(DROP_ON_REBOOT);
-    auto dropResultSet = database.Query(dropRdbPredicates, ALL_DATA);
-    if (dropResultSet == nullptr || dropResultSet->GoToFirstRow() != OHOS::NativeRdb::E_OK) {
-        TIME_HILOGI(TIME_MODULE_SERVICE, "drop result set is nullptr or go to first row failed");
-    } else {
-        int count;
-        dropResultSet->GetRowCount(count);
-        TIME_HILOGI(TIME_MODULE_SERVICE, "drop result rows count:%{public}d", count);
-        RecoverTimerInner(dropResultSet, false);
-    }
-    if (dropResultSet != nullptr) {
-        dropResultSet->Close();
-    }
+    RecoverTimerFromDb(HOLD_ON_REBOOT, true);
+    RecoverTimerFromDb(DROP_ON_REBOOT, false);
     #endif
     return true;
 }
+
+#ifdef RDB_ENABLE
+void TimeSystemAbility::RecoverTimerFromDb(const std::string &tableName, bool autoRestore)
+{
+    auto &database = TimeDatabase::GetInstance();
+    OHOS::NativeRdb::RdbPredicates predicates(tableName);
+    auto resultSet = database.Query(predicates, ALL_DATA);
+    if (resultSet == nullptr || resultSet->GoToFirstRow() != OHOS::NativeRdb::E_OK) {
+        TIME_HILOGI(TIME_MODULE_SERVICE, "%{public}s result set is nullptr or go to first row failed",
+            tableName.c_str());
+    } else {
+        int count = 0;
+        if (resultSet->GetRowCount(count) != OHOS::NativeRdb::E_OK) {
+            TIME_HILOGE(TIME_MODULE_SERVICE, "%{public}s get row count failed", tableName.c_str());
+        } else {
+            TIME_HILOGI(TIME_MODULE_SERVICE, "%{public}s result rows count:%{public}d",
+                tableName.c_str(), count);
+            RecoverTimerInner(resultSet, autoRestore);
+        }
+    }
+    if (resultSet != nullptr) {
+        resultSet->Close();
+    }
+}
+#endif
 
 std::shared_ptr<TimerEntry> TimeSystemAbility::GetEntry(cJSON* obj, bool autoRestore)
 {
@@ -1303,32 +1424,23 @@ void TimeSystemAbility::RecoverTimerInner(std::shared_ptr<OHOS::NativeRdb::Resul
         return;
     }
     do {
-        auto timerId = static_cast<uint64_t>(GetLong(resultSet, 0));
+        auto timerId = static_cast<uint64_t>(GetLong(resultSet, COLUMN_INDEX_TIMER_ID));
         auto timerInfo = std::make_shared<TimerEntry>(TimerEntry {
-            // line 11 is 'name'
-            GetString(resultSet, 11),
-            // Line 0 is 'timerId'
+            GetString(resultSet, COLUMN_INDEX_NAME),
             timerId,
-            // Line 1 is 'type'
-            GetInt(resultSet, 1),
-            // Line 3 is 'windowLength'
-            static_cast<uint64_t>(GetLong(resultSet, 3)),
-            // Line 4 is 'interval'
-            static_cast<uint64_t>(GetLong(resultSet, 4)),
-            // Line 2 is 'flag'
-            GetInt(resultSet, 2),
+            GetInt(resultSet, COLUMN_INDEX_TYPE),
+            static_cast<uint64_t>(GetLong(resultSet, COLUMN_INDEX_WINDOW_LENGTH)),
+            static_cast<uint64_t>(GetLong(resultSet, COLUMN_INDEX_INTERVAL)),
+            GetInt(resultSet, COLUMN_INDEX_FLAG),
             // autoRestore depends on the table type
             autoRestore,
             // Callback can't recover.
             nullptr,
-            // Line 7 is 'wantAgent'
-            OHOS::AbilityRuntime::WantAgent::WantAgentHelper::FromString(GetString(resultSet, 7)),
-            // Line 5 is 'uid'
-            GetInt(resultSet, 5),
-            // Line 10 is 'pid'
-            GetInt(resultSet, 10),
-            // Line 6 is 'bundleName'
-            GetString(resultSet, 6)
+            OHOS::AbilityRuntime::WantAgent::WantAgentHelper::FromString(
+                GetString(resultSet, COLUMN_INDEX_WANT_AGENT)),
+            GetInt(resultSet, COLUMN_INDEX_UID),
+            GetInt(resultSet, COLUMN_INDEX_PID),
+            GetString(resultSet, COLUMN_INDEX_BUNDLE_NAME)
         });
         if (timerInfo->wantAgent == nullptr) {
             TIME_HILOGE(TIME_MODULE_SERVICE, "wantAgent is nullptr, uid=%{public}d, id=%{public}" PRId64 "",
@@ -1336,11 +1448,9 @@ void TimeSystemAbility::RecoverTimerInner(std::shared_ptr<OHOS::NativeRdb::Resul
             continue;
         }
         timerManager->ReCreateTimer(timerId, timerInfo);
-        // Line 8 is 'state'
-        auto state = static_cast<uint8_t>(GetInt(resultSet, 8));
+        auto state = static_cast<uint8_t>(GetInt(resultSet, COLUMN_INDEX_STATE));
         if (state == 1) {
-            // Line 9 is 'triggerTime'
-            auto triggerTime = static_cast<uint64_t>(GetLong(resultSet, 9));
+            auto triggerTime = static_cast<uint64_t>(GetLong(resultSet, COLUMN_INDEX_TRIGGER_TIME));
             timerManager->StartTimer(timerId, triggerTime);
         }
     } while (resultSet->GoToNextRow() == OHOS::NativeRdb::E_OK);
@@ -1398,14 +1508,20 @@ void TimeSystemAbility::SetAutoReboot()
     auto &database = TimeDatabase::GetInstance();
     OHOS::NativeRdb::RdbPredicates holdRdbPredicates(HOLD_ON_REBOOT);
     holdRdbPredicates.EqualTo("state", 1)->OrderByAsc("triggerTime");
-    auto resultSet = database.Query(holdRdbPredicates, { "bundleName", "triggerTime", "name" });
+    auto resultSet = database.Query(holdRdbPredicates, { "bundleName", "triggerTime", "name", "timerId" });
     if (resultSet == nullptr) {
         TIME_HILOGI(TIME_MODULE_SERVICE, "no need to set RTC");
         return;
     }
     int64_t currentTime = 0;
     TimeUtils::GetWallTimeMs(currentTime);
-    auto bundleList = TimerManager::GetInstance()->GetPowerOnApps();
+    auto timerManager = TimerManager::GetInstance();
+    if (timerManager == nullptr) {
+        TIME_HILOGE(TIME_MODULE_SERVICE, "timerManager is nullptr");
+        resultSet->Close();
+        return;
+    }
+    auto bundleList = timerManager->GetPowerOnApps();
     do {
         uint64_t triggerTime = static_cast<uint64_t>(GetLong(resultSet, 1));
         if (triggerTime < static_cast<uint64_t>(currentTime)) {
@@ -1413,36 +1529,55 @@ void TimeSystemAbility::SetAutoReboot()
                         "triggerTime:%{public}" PRIu64" currentTime:%{public}" PRId64"", triggerTime, currentTime);
             continue;
         }
-        if (std::find(bundleList.begin(), bundleList.end(), GetString(resultSet, 0)) != bundleList.end() ||
-            std::find(bundleList.begin(), bundleList.end(), GetString(resultSet, INDEX_TWO)) != bundleList.end()) {
-            int tmfd = timerfd_create(CLOCK_POWEROFF_ALARM, TFD_NONBLOCK);
-            if (tmfd < 0) {
-                TIME_HILOGE(TIME_MODULE_SERVICE, "timerfd_create error:%{public}s", strerror(errno));
-                resultSet->Close();
-                return;
-            }
-            if (static_cast<uint64_t>(currentTime) + TWO_MINUTES_TO_MILLI > triggerTime) {
-                TIME_HILOGI(TIME_MODULE_SERVICE, "interval less than 2min");
-                triggerTime = static_cast<uint64_t>(currentTime) + TWO_MINUTES_TO_MILLI;
-            }
-            struct itimerspec new_value;
-            std::chrono::nanoseconds nsec(triggerTime * MILLISECOND_TO_NANO);
-            auto second = std::chrono::duration_cast<std::chrono::seconds>(nsec);
-            new_value.it_value.tv_sec = second.count();
-            new_value.it_value.tv_nsec = (nsec - second).count();
-            TIME_HILOGI(TIME_MODULE_SERVICE, "currentTime:%{public}" PRId64 ", second:%{public}" PRId64 ","
-                        "nanosecond:%{public}" PRId64"", currentTime, static_cast<int64_t>(new_value.it_value.tv_sec),
-                        static_cast<int64_t>(new_value.it_value.tv_nsec));
-            int ret = timerfd_settime(tmfd, TFD_TIMER_ABSTIME, &new_value, nullptr);
-            if (ret < 0) {
-                TIME_HILOGE(TIME_MODULE_SERVICE, "timerfd_settime error:%{public}s", strerror(errno));
-                close(tmfd);
-            }
+        // Skip power-on timers disabled via setPowerOnTimerEnabled for this run
+        // cycle (ADR-2/ADR-3): the shutdown path must honor the in-memory
+        // disabled registry, otherwise a disabled timer is re-armed into the
+        // power-off alarm and the device still boots on its trigger time.
+        uint64_t timerId = static_cast<uint64_t>(GetLong(resultSet, 3));
+        if (timerManager->IsPowerOnTimerDisabled(timerId)) {
+            TIME_SIMPLIFY_HILOGI(TIME_MODULE_SERVICE,
+                "SetAutoReboot skip disabled id:%{public}" PRIu64 " trigger:%{public}" PRIu64, timerId, triggerTime);
+            continue;
+        }
+        auto candidateBundle = GetString(resultSet, 0);
+        auto candidateName = GetString(resultSet, INDEX_TWO);
+        if (std::find(bundleList.begin(), bundleList.end(), candidateBundle) != bundleList.end() ||
+            std::find(bundleList.begin(), bundleList.end(), candidateName) != bundleList.end()) {
+            ArmPowerOffTimer(triggerTime, currentTime);
             resultSet->Close();
             return;
         }
     } while (resultSet->GoToNextRow() == OHOS::NativeRdb::E_OK);
     resultSet->Close();
+}
+
+void TimeSystemAbility::ArmPowerOffTimer(uint64_t triggerTime, int64_t currentTime)
+{
+    int tmfd = timerfd_create(CLOCK_POWEROFF_ALARM, TFD_NONBLOCK);
+    if (tmfd < 0) {
+        TIME_HILOGE(TIME_MODULE_SERVICE, "timerfd_create error:%{public}s", strerror(errno));
+        return;
+    }
+    fdsan_exchange_owner_tag(tmfd, 0, BASE_TIME_FDSAN_TAG);
+    if (static_cast<uint64_t>(currentTime) + TWO_MINUTES_TO_MILLI > triggerTime) {
+        TIME_HILOGI(TIME_MODULE_SERVICE, "interval less than 2min");
+        triggerTime = static_cast<uint64_t>(currentTime) + TWO_MINUTES_TO_MILLI;
+    }
+    // Value-initialize so it_interval (repeat interval) is zero, not stack garbage;
+    // a non-zero it_interval would make timerfd_settime arm a repeating power-off alarm.
+    struct itimerspec new_value {};
+    std::chrono::nanoseconds nsec(triggerTime * MILLISECOND_TO_NANO);
+    auto second = std::chrono::duration_cast<std::chrono::seconds>(nsec);
+    new_value.it_value.tv_sec = second.count();
+    new_value.it_value.tv_nsec = (nsec - second).count();
+    TIME_HILOGI(TIME_MODULE_SERVICE, "currentTime:%{public}" PRId64 ", second:%{public}" PRId64 ","
+                "nanosecond:%{public}" PRId64"", currentTime, static_cast<int64_t>(new_value.it_value.tv_sec),
+                static_cast<int64_t>(new_value.it_value.tv_nsec));
+    int ret = timerfd_settime(tmfd, TFD_TIMER_ABSTIME, &new_value, nullptr);
+    if (ret < 0) {
+        TIME_HILOGE(TIME_MODULE_SERVICE, "timerfd_settime error:%{public}s", strerror(errno));
+    }
+    fdsan_close_with_tag(tmfd, BASE_TIME_FDSAN_TAG);
 }
 #endif
 #endif

@@ -103,10 +103,22 @@ static int64_t DEFAULT_RUNNING_LOCK_DURATION_NS = 1 * NANO_TO_SECOND;
 constexpr int REASON_NATIVE_API = 0;
 constexpr int REASON_APP_API = 1;
 #endif
+
+// Truncate timer id to at most 5 digits (keep the most significant 5 digits) to reduce log length.
+// e.g. 12345678 -> 12345, 123 -> 123
+constexpr int64_t TIMER_ID_TRUNCATE_THRESHOLD = 100000;
+constexpr int64_t TIMER_ID_TRUNCATE_DIVISOR = 10;
+inline int64_t TruncateTimerId(int64_t id)
+{
+    while (id >= TIMER_ID_TRUNCATE_THRESHOLD) {
+        id /= TIMER_ID_TRUNCATE_DIVISOR;
+    }
+    return id;
+}
 }
 
 std::mutex TimerManager::instanceLock_;
-TimerManager* TimerManager::instance_ = nullptr;
+std::atomic<TimerManager*> TimerManager::instance_ {nullptr};
 
 extern bool AddBatchLocked(std::vector<std::shared_ptr<Batch>> &list, const std::shared_ptr<Batch> &batch);
 
@@ -125,7 +137,7 @@ std::vector<std::string> TimerManager::GetPowerOnApps()
 #endif
 
 TimerManager::TimerManager(std::shared_ptr<TimerHandler> impl)
-    : random_ {static_cast<uint64_t>(time(nullptr))},
+    : random_ {std::random_device{}()},
       runFlag_ {true},
       handler_ {std::move(impl)},
       lastTimeChangeClockTime_ {system_clock::time_point::min()},
@@ -140,15 +152,20 @@ TimerManager::TimerManager(std::shared_ptr<TimerHandler> impl)
 
 TimerManager* TimerManager::GetInstance()
 {
-    if (instance_ == nullptr) {
+    TimerManager* inst = instance_.load(std::memory_order_acquire);
+    if (inst == nullptr) {
         std::lock_guard<std::mutex> autoLock(instanceLock_);
-        if (instance_ == nullptr) {
+        inst = instance_.load(std::memory_order_relaxed);
+        if (inst == nullptr) {
             auto impl = TimerHandler::Create();
             if (impl == nullptr) {
                 TIME_HILOGE(TIME_MODULE_SERVICE, "Create Timer handle failed");
                 return nullptr;
             }
-            instance_ = new TimerManager(impl);
+            // Construct and fully initialize into a local pointer first; only publish to instance_
+            // after lockOptimizer_ (and other members) are set, so concurrent callers taking the
+            // lock-free fast path never observe a partially initialized singleton.
+            inst = new TimerManager(impl);
             std::vector<std::string> bundleList = TimeFileUtils::GetParameterList(AUTO_RESTORE_TIMER_APPS);
             if (!bundleList.empty()) {
                 NEED_RECOVER_ON_REBOOT = bundleList;
@@ -158,15 +175,16 @@ TimerManager* TimerManager::GetInstance()
                 TimeFileUtils::GetIntParameter(RUNNING_LOCK_DURATION_PARAMETER,
                                                USE_LOCK_ONE_SEC_IN_NANO);
             #ifdef RUNNING_LOCK_OPTIMIZE
-            instance_->lockOptimizer_ = std::make_shared<TimerLockOptimizer>(instance_);
+            inst->lockOptimizer_ = std::make_shared<TimerLockOptimizer>(inst);
             #endif
             #endif
+            instance_.store(inst, std::memory_order_release);
         }
     }
-    if (instance_ == nullptr) {
+    if (inst == nullptr) {
         TIME_HILOGE(TIME_MODULE_SERVICE, "Create Timer manager failed");
     }
-    return instance_;
+    return inst;
 }
 
 #ifdef RDB_ENABLE
@@ -191,23 +209,30 @@ OHOS::NativeRdb::ValuesBucket GetInsertValues(std::shared_ptr<TimerEntry> timerI
 #endif
 
 // needs to acquire the lock `entryMapMutex_` before calling this method
-void TimerManager::AddTimerName(int uid, std::string name, uint64_t timerId)
+// Returns the old timerId that was replaced by the new one (0 if no replacement happened).
+// When a replacement happens, needRecover is set to the replaced timer's recover-on-reboot flag so
+// the caller can call UpdateOrDeleteDatabase for the returned id outside the lock, avoiding holding
+// entryMapMutex_ during SQLite/JSON file I/O.
+// 0 is a safe "no replacement" sentinel: CreateTimer forces timerId to a non-zero random
+// value when the caller passes 0, so timerNameMap_ never stores 0 and a returned 0 can
+// never alias a real replaced timer.
+uint64_t TimerManager::AddTimerName(int uid, std::string name, uint64_t timerId, bool &needRecover)
 {
+    needRecover = false;
     if (timerNameMap_.find(uid) == timerNameMap_.end() || timerNameMap_[uid].find(name) == timerNameMap_[uid].end()) {
         timerNameMap_[uid][name] = timerId;
         TIME_SIMPLIFY_HILOGI(TIME_MODULE_SERVICE, "%{public}s:%{public}" PRId64 "", name.c_str(), timerId);
-        return;
+        return 0;
     }
     auto oldTimerId = timerNameMap_[uid][name];
     if (timerId != oldTimerId) {
-        bool needRecover =  false;
         StopTimerInnerLocked(true, oldTimerId, needRecover);
-        UpdateOrDeleteDatabase(true, oldTimerId, needRecover);
         timerNameMap_[uid][name] = timerId;
         TIME_HILOGW(TIME_MODULE_SERVICE, "create:%{public}" PRId64 " name:%{public}s in %{public}d already exist "
             "destory:%{public}" PRId64 "", timerId, name.c_str(), uid, oldTimerId);
+        return oldTimerId;
     }
-    return;
+    return 0;
 }
 
 // needs to acquire the lock `entryMapMutex_` before calling this method
@@ -231,6 +256,38 @@ void TimerManager::DeleteTimerName(int uid, std::string name, uint64_t timerId)
         "timer %{public}" PRId64 " not exist in map, name:%{public}s uid%{public}d", timerId, name.c_str(), uid);
 }
 
+/**
+ * Generates a random timer id when the given id is 0 and keeps the first value
+ * that is unused in timerEntryMap_.
+ * Needs to acquire the lock `entryMapMutex_` before calling this method.
+ */
+void TimerManager::GenerateTimerIdLocked(uint64_t &timerId)
+{
+    if (timerId != 0) {
+        return;
+    }
+    for (int retryCount = 0; retryCount < MAX_RANDOM_TIMES; retryCount++) {
+        // random_() needs to be protected in a lock.
+        timerId = random_();
+        if (timerId != 0 && timerEntryMap_.find(timerId) == timerEntryMap_.end()) {
+            break;
+        }
+    }
+}
+
+void TimerManager::InsertTimerToDatabase(std::shared_ptr<TimerEntry> timerInfo, TimerPara &paras,
+    std::string bundleName)
+{
+    auto tableName = (CheckNeedRecoverOnReboot(bundleName, paras.timerType, paras.autoRestore)
+                      ? HOLD_ON_REBOOT
+                      : DROP_ON_REBOOT);
+    #ifdef RDB_ENABLE
+    TimeDatabase::GetInstance().Insert(tableName, GetInsertValues(timerInfo, paras));
+    #else
+    CjsonHelper::GetInstance().Insert(tableName, timerInfo);
+    #endif
+}
+
 int32_t TimerManager::CreateTimer(TimerPara &paras,
                                   std::function<int32_t (const uint64_t)> callback,
                                   std::shared_ptr<WantAgent> wantAgent,
@@ -249,48 +306,56 @@ int32_t TimerManager::CreateTimer(TimerPara &paras,
     }
     auto timerName = paras.name;
     std::shared_ptr<TimerEntry> timerInfo;
+    uint64_t replacedTimerId = 0;
+    bool replacedNeedRecover = false;
     {
         std::lock_guard<std::mutex> lock(entryMapMutex_);
-        if (timerId == 0) {
-            int retryCount;
-            for (retryCount = 0; retryCount < MAX_RANDOM_TIMES; retryCount++) {
-                // random_() needs to be protected in a lock.
-                timerId = random_();
-                if (timerId != 0 && timerEntryMap_.find(timerId) == timerEntryMap_.end()) {
-                    break;
-                }
-            }
-        }
+        GenerateTimerIdLocked(timerId);
         timerInfo = std::make_shared<TimerEntry>(TimerEntry {timerName, timerId, paras.timerType, paras.windowLength,
             paras.interval, paras.flag, paras.autoRestore, std::move(callback), wantAgent, uid, pid, bundleName});
-        IncreaseTimerCount(uid);
-        timerEntryMap_.insert(std::make_pair(timerId, timerInfo));
-        if (timerName != "") {
-            AddTimerName(uid, timerName, timerId);
+        auto insertResult = timerEntryMap_.insert(std::make_pair(timerId, timerInfo));
+        if (!insertResult.second) {
+            TIME_HILOGE(TIME_MODULE_SERVICE, "CreateTimer id:%{public}" PRId64 " already exist", timerId);
         }
+        IncreaseTimerCount(uid);
+        if (timerName != "") {
+            replacedTimerId = AddTimerName(uid, timerName, timerId, replacedNeedRecover);
+        }
+    }
+    if (replacedTimerId != 0) {
+        UpdateOrDeleteDatabase(true, replacedTimerId, replacedNeedRecover);
     }
     if (type == NOT_STORE) {
         return E_TIME_OK;
     }
-    auto tableName = (CheckNeedRecoverOnReboot(bundleName, paras.timerType, paras.autoRestore)
-                      ? HOLD_ON_REBOOT
-                      : DROP_ON_REBOOT);
-    #ifdef RDB_ENABLE
-    TimeDatabase::GetInstance().Insert(tableName, GetInsertValues(timerInfo, paras));
-    #else
-    CjsonHelper::GetInstance().Insert(tableName, timerInfo);
-    #endif
+    InsertTimerToDatabase(timerInfo, paras, bundleName);
     return E_TIME_OK;
 }
 
 void TimerManager::ReCreateTimer(uint64_t timerId, std::shared_ptr<TimerEntry> timerInfo)
 {
-    std::lock_guard<std::mutex> lock(entryMapMutex_);
-    timerEntryMap_.insert(std::make_pair(timerId, timerInfo));
-    if (timerInfo->name != "") {
-        AddTimerName(timerInfo->uid, timerInfo->name, timerId);
+    uint64_t replacedTimerId = 0;
+    bool replacedNeedRecover = false;
+    {
+        std::lock_guard<std::mutex> lock(entryMapMutex_);
+        // Check the insert return value: if timerId already exists, insert silently
+        // fails (the original entry is not overwritten). Continuing to call
+        // AddTimerName/IncreaseTimerCount in that case would inflate the timer count
+        // and could mistakenly destroy an existing timer with the same name via the
+        // name map, leaving it inconsistent with timerEntryMap_.
+        auto result = timerEntryMap_.insert(std::make_pair(timerId, timerInfo));
+        if (!result.second) {
+            TIME_HILOGE(TIME_MODULE_SERVICE, "ReCreateTimer id:%{public}" PRId64 " already exist", timerId);
+            return;
+        }
+        if (timerInfo->name != "") {
+            replacedTimerId = AddTimerName(timerInfo->uid, timerInfo->name, timerId, replacedNeedRecover);
+        }
+        IncreaseTimerCount(timerInfo->uid);
     }
-    IncreaseTimerCount(timerInfo->uid);
+    if (replacedTimerId != 0) {
+        UpdateOrDeleteDatabase(true, replacedTimerId, replacedNeedRecover);
+    }
 }
 
 int32_t TimerManager::StartTimer(uint64_t timerId, uint64_t triggerTime)
@@ -309,17 +374,17 @@ int32_t TimerManager::StartTimer(uint64_t timerId, uint64_t triggerTime)
                 "int:%{public}" PRId64 " trig:%{public}s pid:%{public}d", timerId, timerInfo->type, timerInfo->interval,
                 std::to_string(triggerTime).c_str(), IPCSkeleton::GetCallingPid());
         }
-        {
-            // To prevent the same ID from being started repeatedly,
-            // the later start overwrites the earlier start.
-            std::lock_guard<std::mutex> lock(mutex_);
-            RemoveLocked(timerId, false);
-        }
         auto alarm = TimerInfo::CreateTimerInfo(timerInfo->name, timerInfo->id, timerInfo->type, triggerTime,
             timerInfo->windowLength, timerInfo->interval, timerInfo->flag, timerInfo->autoRestore, timerInfo->callback,
             timerInfo->wantAgent, timerInfo->uid, timerInfo->pid, timerInfo->bundleName);
-        std::lock_guard<std::mutex> lockGuard(mutex_);
-        SetHandlerLocked(alarm);
+        {
+            // Remove-then-insert must be atomic within the same lock to prevent concurrent
+            // threads (e.g. TimerLooper) from inserting a timer with the same timerId during
+            // the unlocked window, which would cause duplicate entries in alarmBatches_.
+            std::lock_guard<std::mutex> lockGuard(mutex_);
+            RemoveLocked(timerId, false);
+            SetHandlerLocked(alarm);
+        }
     }
     if (timerInfo->wantAgent) {
         auto tableName = (CheckNeedRecoverOnReboot(timerInfo->bundleName, timerInfo->type, timerInfo->autoRestore)
@@ -357,17 +422,17 @@ int32_t TimerManager::StartTimerGroup(std::vector<std::pair<uint64_t, uint64_t>>
         TIME_SIMPLIFY_HILOGI(TIME_MODULE_SERVICE, "start:%{public}" PRIu64 " typ:%{public}d "
             "int:%{public}" PRId64 " trig:%{public}s pid:%{public}d", timerId, timerInfo->type, timerInfo->interval,
             std::to_string(triggerTime).c_str(), IPCSkeleton::GetCallingPid());
-        {
-            // To prevent the same ID from being started repeatedly,
-            // the later start overwrites the earlier start
-            std::lock_guard<std::mutex> lock(mutex_);
-            RemoveLocked(timerId, false);
-        }
         auto alarm = TimerInfo::CreateTimerInfo(timerInfo->name, timerInfo->id, timerInfo->type, triggerTime,
             timerInfo->windowLength, timerInfo->interval, timerInfo->flag, timerInfo->autoRestore, timerInfo->callback,
             timerInfo->wantAgent, timerInfo->uid, timerInfo->pid, timerInfo->bundleName);
-        std::lock_guard<std::mutex> lockGuard(mutex_);
-        SetHandlerLocked(alarm);
+        {
+            // Remove-then-insert must be atomic within the same lock to prevent concurrent
+            // threads from inserting a timer with the same timerId during the unlocked
+            // window, which would cause duplicate entries in alarmBatches_.
+            std::lock_guard<std::mutex> lockGuard(mutex_);
+            RemoveLocked(timerId, false);
+            SetHandlerLocked(alarm);
+        }
     }
     CjsonHelper::GetInstance().UpdateTriggerGroup(tableName, timerVec);
     return E_TIME_OK;
@@ -424,9 +489,9 @@ void TimerManager::ShowTimerCountByUid(int count)
 {
     std::string uidStr = "";
     std::string countStr = "";
-    int uidArr[TIMER_COUNT_TOP_NUM];
-    int createTimerCountArr[TIMER_COUNT_TOP_NUM];
-    int startTimerCountArr[TIMER_COUNT_TOP_NUM];
+    int uidArr[TIMER_COUNT_TOP_NUM] = {0};
+    int createTimerCountArr[TIMER_COUNT_TOP_NUM] = {0};
+    int startTimerCountArr[TIMER_COUNT_TOP_NUM] = {0};
     auto size = static_cast<int>(timerCount_.size());
     std::sort(timerCount_.begin(), timerCount_.end(),
         [](const std::pair<int32_t, int32_t>& a, const std::pair<int32_t, int32_t>& b) {
@@ -490,6 +555,16 @@ int32_t TimerManager::StopTimerInnerLocked(bool needDestroy, uint64_t timerNumbe
         auto uid = it->second->uid;
         auto name = it->second->name;
         timerEntryMap_.erase(it);
+        #ifdef SET_AUTO_REBOOT_ENABLE
+        {
+            // Hygiene: a destroyed timer's id must not linger in the disabled registry (INV-6).
+            // The looper thread reads this registry under mutex_ in
+            // ReschedulePowerOnTimerLocked, so hold mutex_ here too (lock order
+            // entryMapMutex_ -> mutex_, matching the RemoveHandler call above).
+            std::lock_guard<std::mutex> lockPowerOn(mutex_);
+            disabledPowerOnTimerIds_.erase(timerNumber);
+        }
+        #endif
         DecreaseTimerCount(uid);
         if (name != "") {
             DeleteTimerName(uid, name, timerNumber);
@@ -578,7 +653,11 @@ void TimerManager::RemoveLocked(uint64_t id, bool needReschedule)
         mPendingIdleUntil_ = nullptr;
         bool isAdjust = AdjustTimersBasedOnDeviceIdle();
         delayedTimers_.clear();
-        for (const auto &pendingTimer : pendingDelayTimers_) {
+        // Iterate over a snapshot: SetHandlerLocked below may push_back into pendingDelayTimers_
+        // (when an IDLE_UNTIL timer it sets re-enables mPendingIdleUntil_, and a later pending
+        // timer is not allowed while idle), which would invalidate the range-for iterators.
+        auto pendingSnapshot = pendingDelayTimers_;
+        for (const auto &pendingTimer : pendingSnapshot) {
             TIME_HILOGI(TIME_MODULE_SERVICE, "Set timer from delay list, id=%{public}" PRId64 "", pendingTimer->id);
             auto bootTimePoint = TimeUtils::GetBootTimeNs();
             if (pendingTimer->whenElapsed <= bootTimePoint) {
@@ -791,6 +870,9 @@ bool TimerManager::ProcTriggerTimer(std::shared_ptr<TimerInfo> &alarm,
 
 bool IsNoLog(std::shared_ptr<TimerInfo> alarm)
 {
+    if (alarm == nullptr) {
+        return true;
+    }
     return (std::find(NO_LOG_APP_LIST.begin(), NO_LOG_APP_LIST.end(), alarm->bundleName) != NO_LOG_APP_LIST.end())
         && (alarm->repeatInterval != std::chrono::milliseconds(0))
         && (!alarm->wakeup);
@@ -824,8 +906,8 @@ bool TimerManager::TriggerTimersLocked(std::vector<std::shared_ptr<TimerInfo>> &
             auto alarm = batch->Get(i);
             triggerList.push_back(alarm);
             if (!IsNoLog(alarm) && alarm->id != TimeTickNotify::GetInstance().GetTickTimerId()) {
-                TIME_SIMPLIFY_HILOGW(TIME_MODULE_SERVICE, "uid:%{public}d id:%{public}" PRId64 " wk:%{public}u",
-                    alarm->uid, alarm->id, alarm->wakeup);
+                TIME_SIMPLIFY_HILOGW(TIME_MODULE_SERVICE, "tg:%{public}d %{public}" PRId64 " %{public}u",
+                    alarm->uid, TruncateTimerId(alarm->id), alarm->wakeup);
             }
             if (alarm->wakeup) {
                 hasWakeup = true;
@@ -913,6 +995,122 @@ void TimerManager::DeleteTimerFromPowerOnTimerListById(uint64_t timerId)
     #endif
 }
 
+std::shared_ptr<TimerInfo> TimerManager::BuildTimerInfoFromEntry(const std::shared_ptr<TimerEntry>& entry)
+{
+    return std::make_shared<TimerInfo>(entry->name, entry->id, entry->type, std::chrono::milliseconds(0),
+        std::chrono::steady_clock::time_point(), std::chrono::milliseconds(entry->windowLength),
+        std::chrono::steady_clock::time_point(), std::chrono::milliseconds(entry->interval), entry->callback,
+        entry->wantAgent, entry->flag, entry->autoRestore, entry->uid, entry->pid, entry->bundleName);
+}
+
+bool TimerManager::EnableAllPowerOnTimersLocked()
+{
+    if (disabledPowerOnTimerIds_.empty()) {
+        return false;
+    }
+    size_t restoredCount = disabledPowerOnTimerIds_.size();
+    disabledPowerOnTimerIds_.clear();
+    TIME_SIMPLIFY_HILOGI(TIME_MODULE_SERVICE, "PowerOnTimer enable all, restored:%{public}zu", restoredCount);
+    return true;
+}
+
+bool TimerManager::DisableAllPowerOnTimersLocked()
+{
+    bool registryChanged = false;
+    for (const auto &entryPair : timerEntryMap_) {
+        auto timerInfo = BuildTimerInfoFromEntry(entryPair.second);
+        if (IsPowerOnTimer(timerInfo) && disabledPowerOnTimerIds_.insert(entryPair.first).second) {
+            registryChanged = true;
+        }
+    }
+    TIME_SIMPLIFY_HILOGI(TIME_MODULE_SERVICE, "PowerOnTimer disable all, disabled:%{public}zu",
+        disabledPowerOnTimerIds_.size());
+    return registryChanged;
+}
+
+bool TimerManager::SetPowerOnTimerEnabledByNameLocked(const std::string &name, bool enable)
+{
+    bool registryChanged = false;
+    std::vector<uint64_t> matchedTimerIds;
+    for (const auto &uidTimerMap : timerNameMap_) {
+        auto it = uidTimerMap.second.find(name);
+        if (it != uidTimerMap.second.end()) {
+            matchedTimerIds.push_back(it->second);
+        }
+    }
+    for (auto timerId : matchedTimerIds) {
+        auto entryIt = timerEntryMap_.find(timerId);
+        if (entryIt == timerEntryMap_.end()) {
+            continue;
+        }
+        if (enable) {
+            // enable = restore for this run cycle: remove from disabled set whenever present.
+            if (disabledPowerOnTimerIds_.erase(timerId) > 0) {
+                registryChanged = true;
+                TIME_SIMPLIFY_HILOGI(TIME_MODULE_SERVICE, "PowerOnTimer restored id:%{public}" PRIu64 "", timerId);
+            }
+            continue;
+        }
+        // disable: only mark power-on timers.
+        auto timerInfo = BuildTimerInfoFromEntry(entryIt->second);
+        if (IsPowerOnTimer(timerInfo) && disabledPowerOnTimerIds_.insert(timerId).second) {
+            registryChanged = true;
+            TIME_SIMPLIFY_HILOGI(TIME_MODULE_SERVICE, "PowerOnTimer disabled id:%{public}" PRIu64 "", timerId);
+        }
+    }
+    return registryChanged;
+}
+
+int32_t TimerManager::SetPowerOnTimerEnabledByName(const std::string &name, bool enable)
+{
+    // Lock order: entryMapMutex_ -> mutex_ (never reversed).
+    std::lock_guard<std::mutex> lockEntry(entryMapMutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
+    bool registryChanged = false;
+    if (name.empty()) {
+        // Empty name means the operation applies to all power-on timers (spec).
+        registryChanged = enable ? EnableAllPowerOnTimersLocked() : DisableAllPowerOnTimersLocked();
+    } else {
+        registryChanged = SetPowerOnTimerEnabledByNameLocked(name, enable);
+    }
+    if (registryChanged) {
+        // Call-and-take-effect (ADR-1): reschedule in the same critical section.
+        #ifdef CALLBACK_AUTOBOOT_ENABLE
+        ReschedulePowerOnTimerLocked(false);
+        #else
+        ReschedulePowerOnTimerLocked();
+        #endif
+    }
+    return E_TIME_OK;
+}
+
+bool TimerManager::IsPowerOnTimerDisabled(uint64_t timerId)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return disabledPowerOnTimerIds_.count(timerId) > 0;
+}
+
+bool TimerManager::GetNextPowerOnTriggerTimeLocked(int64_t currentTime,
+    std::chrono::milliseconds &setTimePoint)
+{
+    size_t index = 0;
+    while (index < powerOnTriggerTimerList_.size()) {
+        auto timerInfo = powerOnTriggerTimerList_[index];
+        auto triggerTime = timerInfo->when;
+        if (triggerTime.count() >= currentTime &&
+            disabledPowerOnTimerIds_.count(timerInfo->id) == 0) {
+            setTimePoint = triggerTime;
+            return true;
+        }
+        if (triggerTime.count() < currentTime) {
+            powerOnTriggerTimerList_.erase(powerOnTriggerTimerList_.begin() + index);
+        } else {
+            index++;
+        }
+    }
+    return false;
+}
+
 #ifdef CALLBACK_AUTOBOOT_ENABLE
 void TimerManager::ReschedulePowerOnTimerLocked(bool isShutDown)
 #else
@@ -925,43 +1123,32 @@ void TimerManager::ReschedulePowerOnTimerLocked()
         TIME_HILOGE(TIME_MODULE_SERVICE, "currentTime get failed");
         return;
     }
-    if (powerOnTriggerTimerList_.size() == 0) {
-        // current version cannot cancel a power-on timer
-        // set trigger time to ten years as a never trigger timer to cancel the timer
-        int64_t timeNeverTrigger = currentTime + TEN_YEARS_TO_SECOND * ONE_THOUSAND;
-        SetLocked(POWER_ON_ALARM, std::chrono::milliseconds(timeNeverTrigger), bootTime);
-        lastSetTime_[POWER_ON_ALARM] = timeNeverTrigger;
-        return;
-    }
     std::sort(powerOnTriggerTimerList_.begin(), powerOnTriggerTimerList_.end(),
         [](const std::shared_ptr<TimerInfo>& a, const std::shared_ptr<TimerInfo>& b) {
             return a->when < b->when;
         });
-    auto timerInfo = powerOnTriggerTimerList_[0];
-    auto setTimePoint = timerInfo->when;
-    while (setTimePoint.count() < currentTime) {
-        powerOnTriggerTimerList_.erase(powerOnTriggerTimerList_.begin());
-        if (powerOnTriggerTimerList_.size() == 0) {
-            // current version cannot cancel a power-on timer
-            // set trigger time to ten years as a never trigger timer to cancel the timer
-            int64_t timeNeverTrigger = currentTime + TEN_YEARS_TO_SECOND * ONE_THOUSAND;
-            SetLocked(POWER_ON_ALARM, std::chrono::milliseconds(timeNeverTrigger), bootTime);
-            lastSetTime_[POWER_ON_ALARM] = timeNeverTrigger;
-            return;
-        }
-        timerInfo = powerOnTriggerTimerList_[0];
-        setTimePoint = timerInfo->when;
+    std::chrono::milliseconds setTimePoint(0);
+    if (!GetNextPowerOnTriggerTimeLocked(currentTime, setTimePoint)) {
+        // Empty list or every remaining entry is disabled: current version cannot
+        // cancel a power-on timer, so set trigger time to ten years as a never
+        // trigger timer to cancel it.
+        int64_t timeNeverTrigger = currentTime + TEN_YEARS_TO_SECOND * ONE_THOUSAND;
+        SetLocked(POWER_ON_ALARM, std::chrono::milliseconds(timeNeverTrigger), bootTime);
+        lastSetTime_[POWER_ON_ALARM] = timeNeverTrigger;
+        TIME_SIMPLIFY_HILOGI(TIME_MODULE_SERVICE, "PowerOnTimer alarm set to never-trigger (no enabled timer)");
+        return;
     }
     #ifdef CALLBACK_AUTOBOOT_ENABLE
-    if (isShutDown && static_cast<uint64_t>(currentTime) + TWO_MINUTES_TO_MILLI > setTimePoint.count()) {
+    if (isShutDown && currentTime + static_cast<int64_t>(TWO_MINUTES_TO_MILLI) > setTimePoint.count()) {
         TIME_HILOGI(TIME_MODULE_SERVICE, "interval less than 2min");
-        auto triggerTime = static_cast<uint64_t>(currentTime) + TWO_MINUTES_TO_MILLI;
-        setTimePoint = std::chrono::milliseconds(triggerTime);
+        setTimePoint = std::chrono::milliseconds(currentTime + static_cast<int64_t>(TWO_MINUTES_TO_MILLI));
     }
     #endif
     if (setTimePoint.count() != lastSetTime_[POWER_ON_ALARM]) {
         SetLocked(POWER_ON_ALARM, setTimePoint, bootTime);
         lastSetTime_[POWER_ON_ALARM] = setTimePoint.count();
+        TIME_SIMPLIFY_HILOGI(TIME_MODULE_SERVICE, "PowerOnTimer alarm rescheduled to %{public}" PRId64 "",
+            static_cast<int64_t>(setTimePoint.count()));
     }
 }
 
@@ -1012,19 +1199,20 @@ void TimerManager::InsertAndBatchTimerLocked(std::shared_ptr<TimerInfo> alarm)
             alarm->maxWhenElapsed.time_since_epoch()).count();
         if (whenElapsedMs != maxWhenElapsedMs) {
             if (whichBatch == -1) {
-                TIME_SIMPLIFY_HILOGW(TIME_MODULE_SERVICE, "id:%{public}" PRIu64 " we:%{public}lld mwe:%{public}lld",
-                    alarm->id, whenElapsedMs, maxWhenElapsedMs);
+                TIME_SIMPLIFY_HILOGW(TIME_MODULE_SERVICE, "we:%{public}" PRIu64 " %{public}lld %{public}lld",
+                    TruncateTimerId(alarm->id), whenElapsedMs, maxWhenElapsedMs);
             } else {
-                TIME_SIMPLIFY_HILOGW(TIME_MODULE_SERVICE, "bat:%{public}" PRId64 " id:%{public}" PRIu64 " "
-                    "we:%{public}lld mwe:%{public}lld", whichBatch, alarm->id, whenElapsedMs, maxWhenElapsedMs);
+                TIME_SIMPLIFY_HILOGW(TIME_MODULE_SERVICE, "bat:%{public}" PRId64 " %{public}" PRIu64 " "
+                    "%{public}lld %{public}lld",
+                    whichBatch, TruncateTimerId(alarm->id), whenElapsedMs, maxWhenElapsedMs);
             }
         } else {
             if (whichBatch == -1) {
-                TIME_SIMPLIFY_HILOGW(TIME_MODULE_SERVICE, "id:%{public}" PRIu64 " we:%{public}lld",
-                    alarm->id, whenElapsedMs);
+                TIME_SIMPLIFY_HILOGW(TIME_MODULE_SERVICE, "we:%{public}" PRIu64 " %{public}lld",
+                    TruncateTimerId(alarm->id), whenElapsedMs);
             } else {
-                TIME_SIMPLIFY_HILOGW(TIME_MODULE_SERVICE, "bat:%{public}" PRId64 " id:%{public}" PRIu64 " "
-                    "we:%{public}lld", whichBatch, alarm->id, whenElapsedMs);
+                TIME_SIMPLIFY_HILOGW(TIME_MODULE_SERVICE, "bat:%{public}" PRId64 " %{public}" PRIu64 " "
+                    "%{public}lld", whichBatch, TruncateTimerId(alarm->id), whenElapsedMs);
             }
         }
     }
@@ -1188,8 +1376,7 @@ std::string TimerManager::GetWantString(int64_t timerId)
         }
         return "";
     }
-    // Line 7 is 'wantAgent'
-    auto wantStr = GetString(holdResultSet, 7);
+    auto wantStr = GetString(holdResultSet, COLUMN_INDEX_WANT_AGENT);
     holdResultSet->Close();
     #else
     auto wantStr = CjsonHelper::GetInstance().QueryWant(HOLD_ON_REBOOT, timerId);
@@ -1341,6 +1528,10 @@ void TimerManager::SetAdjustPolicy(const std::unordered_map<std::string, uint32_
 
 bool TimerManager::AdjustSingleTimer(std::shared_ptr<TimerInfo> timer)
 {
+    if (timer == nullptr) {
+        TIME_HILOGE(TIME_MODULE_SERVICE, "AdjustSingleTimer timer is nullptr");
+        return false;
+    }
     if (!adjustPolicy_ || TimerProxy::GetInstance().IsProxy(timer->uid, 0)
         || TimerProxy::GetInstance().IsProxy(timer->uid, timer->pid)) {
         return false;
@@ -1352,6 +1543,10 @@ bool TimerManager::AdjustSingleTimer(std::shared_ptr<TimerInfo> timer)
 // needs to acquire the lock `proxyMutex_` before calling this method
 bool TimerManager::AdjustSingleTimerLocked(std::shared_ptr<TimerInfo> timer)
 {
+    if (timer == nullptr) {
+        TIME_HILOGE(TIME_MODULE_SERVICE, "AdjustSingleTimerLocked timer is nullptr");
+        return false;
+    }
     if (!adjustPolicy_|| TimerProxy::GetInstance().IsProxyLocked(timer->uid, 0)
         || TimerProxy::GetInstance().IsProxyLocked(timer->uid, timer->pid)) {
         return false;
@@ -1468,8 +1663,9 @@ bool AddBatchLocked(std::vector<std::shared_ptr<Batch>> &list, const std::shared
                                [](const std::shared_ptr<Batch> &first, const std::shared_ptr<Batch> &second) {
                                    return first->GetStart() < second->GetStart();
                                });
+    bool atBegin = (it == list.begin());
     list.insert(it, newBatch);
-    return it == list.begin();
+    return atBegin;
 }
 
 #ifdef HIDUMPER_ENABLE
@@ -1479,13 +1675,13 @@ bool TimerManager::ShowTimerEntryMap(int fd)
     std::lock_guard<std::mutex> lock(entryMapMutex_);
     auto iter = timerEntryMap_.begin();
     for (; iter != timerEntryMap_.end(); iter++) {
-        dprintf(fd, " - dump timer number   = %lu\n", iter->first);
+        dprintf(fd, " - dump timer number   = %" PRIu64 "\n", iter->first);
         dprintf(fd, " * timer name          = %s\n", iter->second->name.c_str());
-        dprintf(fd, " * timer id            = %lu\n", iter->second->id);
+        dprintf(fd, " * timer id            = %" PRIu64 "\n", iter->second->id);
         dprintf(fd, " * timer type          = %d\n", iter->second->type);
         dprintf(fd, " * timer flag          = %u\n", iter->second->flag);
-        dprintf(fd, " * timer window Length = %lld\n", iter->second->windowLength);
-        dprintf(fd, " * timer interval      = %lu\n", iter->second->interval);
+        dprintf(fd, " * timer window Length = %" PRId64 "\n", iter->second->windowLength);
+        dprintf(fd, " * timer interval      = %" PRIu64 "\n", iter->second->interval);
         dprintf(fd, " * timer uid           = %d\n\n", iter->second->uid);
     }
     TIME_HILOGD(TIME_MODULE_SERVICE, "end");
@@ -1501,11 +1697,11 @@ bool TimerManager::ShowTimerEntryById(int fd, uint64_t timerId)
         TIME_HILOGD(TIME_MODULE_SERVICE, "end");
         return false;
     } else {
-        dprintf(fd, " - dump timer number   = %lu\n", iter->first);
-        dprintf(fd, " * timer id            = %lu\n", iter->second->id);
+        dprintf(fd, " - dump timer number   = %" PRIu64 "\n", iter->first);
+        dprintf(fd, " * timer id            = %" PRIu64 "\n", iter->second->id);
         dprintf(fd, " * timer type          = %d\n", iter->second->type);
-        dprintf(fd, " * timer window Length = %lld\n", iter->second->windowLength);
-        dprintf(fd, " * timer interval      = %lu\n", iter->second->interval);
+        dprintf(fd, " * timer window Length = %" PRId64 "\n", iter->second->windowLength);
+        dprintf(fd, " * timer interval      = %" PRIu64 "\n", iter->second->interval);
         dprintf(fd, " * timer uid           = %d\n\n", iter->second->uid);
     }
     TIME_HILOGD(TIME_MODULE_SERVICE, "end");
@@ -1519,8 +1715,9 @@ bool TimerManager::ShowTimerTriggerById(int fd, uint64_t timerId)
     for (size_t i = 0; i < alarmBatches_.size(); i++) {
         for (size_t j = 0; j < alarmBatches_[i]->Size(); j++) {
             if (alarmBatches_[i]->Get(j)->id == timerId) {
-                dprintf(fd, " - dump timer id   = %lu\n", alarmBatches_[i]->Get(j)->id);
-                dprintf(fd, " * timer trigger   = %lld\n", alarmBatches_[i]->Get(j)->origWhen);
+                dprintf(fd, " - dump timer id   = %" PRIu64 "\n", alarmBatches_[i]->Get(j)->id);
+                dprintf(fd, " * timer trigger   = %" PRId64 "\n",
+                    static_cast<int64_t>(alarmBatches_[i]->Get(j)->origWhen.count()));
             }
         }
     }
@@ -1537,23 +1734,24 @@ bool TimerManager::ShowIdleTimerInfo(int fd)
         dprintf(fd, " - dump idle timer id  = %lu\n", mPendingIdleUntil_->id);
         dprintf(fd, " * timer type          = %d\n", mPendingIdleUntil_->type);
         dprintf(fd, " * timer flag          = %u\n", mPendingIdleUntil_->flags);
-        dprintf(fd, " * timer window Length = %lu\n", mPendingIdleUntil_->windowLength);
-        dprintf(fd, " * timer interval      = %lu\n", mPendingIdleUntil_->repeatInterval);
-        dprintf(fd, " * timer whenElapsed   = %lu\n", mPendingIdleUntil_->whenElapsed);
+        dprintf(fd, " * timer window Length = %" PRId64 "\n", mPendingIdleUntil_->windowLength.count());
+        dprintf(fd, " * timer interval      = %" PRId64 "\n", mPendingIdleUntil_->repeatInterval.count());
+        dprintf(fd, " * timer whenElapsed   = %" PRId64 "\n",
+            mPendingIdleUntil_->whenElapsed.time_since_epoch().count());
         dprintf(fd, " * timer uid           = %d\n\n", mPendingIdleUntil_->uid);
     }
     for (const auto &pendingTimer : pendingDelayTimers_) {
         dprintf(fd, " - dump pending delay timer id  = %lu\n", pendingTimer->id);
         dprintf(fd, " * timer type          = %d\n", pendingTimer->type);
         dprintf(fd, " * timer flag          = %u\n", pendingTimer->flags);
-        dprintf(fd, " * timer window Length = %lu\n", pendingTimer->windowLength);
-        dprintf(fd, " * timer interval      = %lu\n", pendingTimer->repeatInterval);
-        dprintf(fd, " * timer whenElapsed   = %lu\n", pendingTimer->whenElapsed);
+        dprintf(fd, " * timer window Length = %" PRId64 "\n", pendingTimer->windowLength.count());
+        dprintf(fd, " * timer interval      = %" PRId64 "\n", pendingTimer->repeatInterval.count());
+        dprintf(fd, " * timer whenElapsed   = %" PRId64 "\n", pendingTimer->whenElapsed.time_since_epoch().count());
         dprintf(fd, " * timer uid           = %d\n\n", pendingTimer->uid);
     }
     for (const auto &delayedTimer : delayedTimers_) {
         dprintf(fd, " - dump delayed timer id = %lu\n", delayedTimer.first);
-        dprintf(fd, " * timer whenElapsed     = %lu\n", delayedTimer.second);
+        dprintf(fd, " * timer whenElapsed     = %" PRId64 "\n", delayedTimer.second.time_since_epoch().count());
     }
     TIME_HILOGD(TIME_MODULE_SERVICE, "end");
     return true;
@@ -1569,7 +1767,12 @@ void TimerManager::OnUserRemoved(int userId)
         std::lock_guard<std::mutex> lock(entryMapMutex_);
         for (auto it = timerEntryMap_.begin(); it != timerEntryMap_.end(); ++it) {
             int userIdOfTimer = -1;
-            AccountSA::OsAccountManager::GetOsAccountLocalIdFromUid(it->second->uid, userIdOfTimer);
+            int getLocalIdErr = AccountSA::OsAccountManager::GetOsAccountLocalIdFromUid(
+                it->second->uid, userIdOfTimer);
+            if (getLocalIdErr != ERR_OK) {
+                TIME_HILOGE(TIME_MODULE_SERVICE, "Get account id from uid failed, errcode:%{public}d", getLocalIdErr);
+                continue;
+            }
             if (userId == userIdOfTimer) {
                 removeList.push_back(it->second);
             }

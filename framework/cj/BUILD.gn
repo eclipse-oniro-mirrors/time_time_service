@@ -32,6 +32,7 @@ ohos_shared_library("cj_system_date_time_ffi") {
       "ability_runtime:wantagent_innerkits",
       "c_utils:utils",
       "hilog:libhilog",
+      "icu:shared_icuuc",
       "init:libbegetutil",
       "ipc:ipc_single",
       "napi:cj_bind_ffi",
@@ -52,6 +53,9 @@ ohos_shared_library("cj_system_date_time_ffi") {
     cfi_cross_dso = true
     debug = time_sanitize_debug
   }
+
+  version_script = "libcj_system_date_time_ffi.map"
+
   innerapi_tags = [ "platformsdk" ]
   subsystem_name = "time"
   part_name = "time_service"

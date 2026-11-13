@@ -634,7 +634,7 @@ HWTEST_F(TimeServiceTimeTest, SntpClient001, TestSize.Level0)
 {
     std::shared_ptr<SNTPClient> ntpClient = std::make_shared<SNTPClient>();
     auto buffer = std::string("31234114451");
-    auto millisecond = ntpClient->GetNtpTimestamp64(0, buffer.c_str());
+    auto millisecond = ntpClient->GetNtpTimestamp64(0, buffer.c_str(), buffer.size());
     EXPECT_GT(millisecond, 0);
 }
 
@@ -654,7 +654,7 @@ HWTEST_F(TimeServiceTimeTest, SntpClient002, TestSize.Level0)
 {
     std::shared_ptr<SNTPClient> ntpClient = std::make_shared<SNTPClient>();
     auto buffer = std::string("31234114451");
-    auto millisecond = ntpClient->GetNtpField32(0, buffer.c_str());
+    auto millisecond = ntpClient->GetNtpField32(0, buffer.c_str(), buffer.size());
     EXPECT_GT(millisecond, 0);
 }
 
@@ -856,7 +856,7 @@ HWTEST_F(TimeServiceTimeTest, SntpClient011, TestSize.Level0)
     char buf[5] = {'1', '2', '3', '4', '5'};
     int array[5] = {0};
     std::shared_ptr<SNTPClient> ntpClient = std::make_shared<SNTPClient>();
-    ntpClient -> GetReferenceId(0, buf, array);
+    ntpClient -> GetReferenceId(0, buf, sizeof(buf), array);
     EXPECT_EQ(array[0], '1');
 }
 
@@ -1361,6 +1361,9 @@ HWTEST_F(TimeServiceTimeTest, SetSystemTime001, TestSize.Level1)
     thread3.join();
     thread4.join();
 
+    // Destroy the NTP timer created by Init() so its background callback
+    // cannot spawn a detached thread after this test's process state changes.
+    NtpUpdateTime::GetInstance().Stop();
     NtpUpdateTime::autoTimeInfo_.status = tmp;
 }
 
@@ -1417,6 +1420,27 @@ HWTEST_F(TimeServiceTimeTest, NtpTime002, TestSize.Level0)
     NtpUpdateTime::GetInstance().RefreshNetworkTimeByTimer(TIMER_ID);
 
     NtpUpdateTime::GetInstance().autoTimeInfo_.status = status;
+}
+
+/**
+* @tc.name: NtpTime003
+* @tc.desc: Test default NTP server list contains NTSC server
+* @tc.precon: NtpUpdateTime service is available
+* @tc.step: 1. Use the default NTP server string
+*           2. Call SplitNtpAddrs method
+*           3. Verify returned list contains ntp.ntsc.ac.cn as first item
+* @tc.expect: SplitNtpAddrs returns ["ntp.ntsc.ac.cn", "1.cn.pool.ntp.org"]
+* @tc.type: FUNC
+* @tc.require: issue#842
+* @tc.level: level0
+*/
+HWTEST_F(TimeServiceTimeTest, NtpTime003, TestSize.Level0)
+{
+    const std::string ntpStr = "ntp.ntsc.ac.cn,1.cn.pool.ntp.org";
+    auto res = NtpUpdateTime::GetInstance().SplitNtpAddrs(ntpStr);
+    EXPECT_EQ(res.size(), 2);
+    EXPECT_EQ(res[0], "ntp.ntsc.ac.cn");
+    EXPECT_EQ(res[1], "1.cn.pool.ntp.org");
 }
 
 /**

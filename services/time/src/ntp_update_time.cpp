@@ -34,7 +34,7 @@ constexpr const char* AUTO_TIME_SYSTEM_PARAMETER = "persist.time.auto_time";
 constexpr const char* AUTO_TIME_STATUS_ON = "ON";
 constexpr const char* AUTO_TIME_STATUS_OFF = "OFF";
 constexpr int64_t ONE_HOUR = 3600000;
-constexpr const char* DEFAULT_NTP_SERVER = "1.cn.pool.ntp.org";
+constexpr const char* DEFAULT_NTP_SERVER = "";
 constexpr int32_t RETRY_TIMES = 2;
 constexpr int64_t MIN_NTP_RETRY_INTERVAL = 10000;
 constexpr int64_t MAX_NTP_RETRY_INTERVAL = HALF_DAY_TO_MILLISECOND;
@@ -44,6 +44,7 @@ constexpr int32_t INCREASE_TIMES = 4;
 AutoTimeInfo NtpUpdateTime::autoTimeInfo_{};
 std::mutex NtpUpdateTime::requestMutex_;
 std::mutex NtpUpdateTime::ntpRetryMutex_;
+std::mutex NtpUpdateTime::autoTimeInfoMutex_;
 uint64_t NtpUpdateTime::timerId_ = 0;
 int64_t NtpUpdateTime::ntpRetryInterval_ = MAX_NTP_RETRY_INTERVAL;
 
@@ -66,9 +67,12 @@ void NtpUpdateTime::Init()
         return;
     }
     RegisterSystemParameterListener();
-    autoTimeInfo_.ntpServer = ntpServer;
-    autoTimeInfo_.ntpServerSpec = ntpServerSpec;
-    autoTimeInfo_.status = autoTime;
+    {
+        std::lock_guard<std::mutex> lock(autoTimeInfoMutex_);
+        autoTimeInfo_.ntpServer = ntpServer;
+        autoTimeInfo_.ntpServerSpec = ntpServerSpec;
+        autoTimeInfo_.status = autoTime;
+    }
     auto callback = [this](uint64_t id) -> int32_t {
         this->RefreshNetworkTimeByTimer(id);
         return E_TIME_OK;
@@ -90,7 +94,7 @@ void NtpUpdateTime::RefreshNetworkTimeByTimer(uint64_t timerId)
         return;
     }
 
-    auto setSystemTime = [this]() { this->SetSystemTime(RETRY_BY_TIMER); };
+    auto setSystemTime = []() { NtpUpdateTime::SetSystemTime(RETRY_BY_TIMER); };
     std::thread thread(setSystemTime);
     thread.detach();
 }
@@ -99,10 +103,20 @@ void NtpUpdateTime::UpdateNITZSetTime()
 {
     auto bootTimeNano = steady_clock::now().time_since_epoch().count();
     auto bootTimeMilli = bootTimeNano / NANO_TO_MILLISECOND;
-    if (TimeUtils::GetBootTimeMs(lastNITZUpdateTime_) != ERR_OK) {
+    int64_t lastNITZUpdateTime = 0;
+    if (TimeUtils::GetBootTimeMs(lastNITZUpdateTime) != ERR_OK) {
         TIME_HILOGE(TIME_MODULE_SERVICE, "get boottime fail");
     }
-    nitzUpdateTimeMilli_ = static_cast<uint64_t>(bootTimeMilli);
+    lastNITZUpdateTime_.store(lastNITZUpdateTime, std::memory_order_relaxed);
+    // Guard int64_t -> uint64_t conversion: a negative bootTimeMilli (abnormal steady_clock
+    // epoch) would wrap to a huge value, breaking the NITZ time check downstream. Keep 0
+    // (= NITZ not set) on negative input.
+    if (bootTimeMilli < 0) {
+        TIME_HILOGE(TIME_MODULE_SERVICE, "invalid bootTimeMilli:%{public}lld", static_cast<long long>(bootTimeMilli));
+        nitzUpdateTimeMilli_.store(0, std::memory_order_relaxed);
+    } else {
+        nitzUpdateTimeMilli_.store(static_cast<uint64_t>(bootTimeMilli), std::memory_order_relaxed);
+    }
 }
 
 std::vector<std::string> NtpUpdateTime::SplitNtpAddrs(const std::string &ntpStr)
@@ -156,12 +170,19 @@ NtpRefreshCode NtpUpdateTime::GetNtpTimeInner()
         return NO_NEED_REFRESH;
     }
 
-    std::vector<std::string> ntpSpecList = SplitNtpAddrs(autoTimeInfo_.ntpServerSpec);
-    std::vector<std::string> ntpList = SplitNtpAddrs(autoTimeInfo_.ntpServer);
+    std::string ntpServerSpec;
+    std::string ntpServer;
+    {
+        std::lock_guard<std::mutex> lock(autoTimeInfoMutex_);
+        ntpServerSpec = autoTimeInfo_.ntpServerSpec;
+        ntpServer = autoTimeInfo_.ntpServer;
+    }
+    std::vector<std::string> ntpSpecList = SplitNtpAddrs(ntpServerSpec);
+    std::vector<std::string> ntpList = SplitNtpAddrs(ntpServer);
     
     for (int i = 0; i < RETRY_TIMES; i++) {
         for (size_t j = 0; j < ntpSpecList.size(); j++) {
-            TIME_HILOGI(TIME_MODULE_SERVICE, "ntpSpecServer is:%{public}s", ntpSpecList[j].c_str());
+            TIME_HILOGD(TIME_MODULE_SERVICE, "ntpSpecServer is:%{public}s", ntpSpecList[j].c_str());
             if (NtpTrustedTime::GetInstance().ForceRefreshTrusted(ntpSpecList[j])) {
                 // if refresh time success, need to clear candidates list
                 NtpTrustedTime::GetInstance().ClearTimeResultCandidates();
@@ -169,7 +190,7 @@ NtpRefreshCode NtpUpdateTime::GetNtpTimeInner()
             }
         }
         for (size_t j = 0; j < ntpList.size(); j++) {
-            TIME_HILOGI(TIME_MODULE_SERVICE, "ntpServer is:%{public}s", ntpList[j].c_str());
+            TIME_HILOGD(TIME_MODULE_SERVICE, "ntpServer is:%{public}s", ntpList[j].c_str());
             if (NtpTrustedTime::GetInstance().ForceRefresh(ntpList[j])) {
                 return REFRESH_SUCCESS;
             }
@@ -228,7 +249,7 @@ bool NtpUpdateTime::GetNtpTime(int64_t &time)
         return false;
     }
 
-    if (autoTimeInfo_.status == AUTO_TIME_STATUS_ON && CheckNeedSetTime(ret, time)) {
+    if (CheckStatus() && CheckNeedSetTime(ret, time)) {
         TimeSystemAbility::GetInstance()->SetTimeInner(time);
     }
     return true;
@@ -236,7 +257,7 @@ bool NtpUpdateTime::GetNtpTime(int64_t &time)
 
 void NtpUpdateTime::SetSystemTime(NtpUpdateSource code)
 {
-    if (autoTimeInfo_.status != AUTO_TIME_STATUS_ON) {
+    if (!GetInstance().CheckStatus()) {
         TIME_HILOGI(TIME_MODULE_SERVICE, "auto sync switch off");
         RefreshNextTriggerTime(code, false, false);
         return;
@@ -273,6 +294,24 @@ void NtpUpdateTime::SetSystemTime(NtpUpdateSource code)
     requestMutex_.unlock();
 }
 
+/**
+ * Retry backoff state machine.
+ * - Success or switch-off: reset the backoff to MAX. The early return without rescheduling
+ *   is intentional: it only fires when the interval already equals MAX and code != RETRY_BY_TIMER.
+ *   In the steady state a retry timer armed with the MAX interval by a previous run is still
+ *   pending, so this branch relies on that existing timer instead of re-arming (TimerManager
+ *   replaces a same-id timer rather than stacking, but re-arming here would still postpone the
+ *   next trigger). Caveat: on a path where no timer was ever armed (e.g. boot with the auto-
+ *   time switch OFF, then the user enables the switch and the first sync succeeds), this early
+ *   return leaves no pending timer and periodic NTP retry stops until the next external
+ *   trigger; otherwise fall through and re-arm with the reset interval.
+ * - Failure (switch on): a failure from any non-timer source (INIT / REGISTER_SUBSCRIBER /
+ *   NET_CONNECTED / NTP_SERVER_CHANGE / AUTO_TIME_CHANGE) resets the backoff to MIN;
+ *   timer-driven retries (RETRY_BY_TIMER) multiply the interval by INCREASE_TIMES up to MAX.
+ * - The default branch logs the unknown code and still reschedules with the current
+ *   interval, so a future NtpUpdateSource value added to this module cannot silently
+ *   stop the periodic NTP refresh chain.
+ */
 void NtpUpdateTime::RefreshNextTriggerTime(NtpUpdateSource code, bool isSuccess, bool isSwitchOpen)
 {
     std::lock_guard<std::mutex> lock(ntpRetryMutex_);
@@ -299,8 +338,11 @@ void NtpUpdateTime::RefreshNextTriggerTime(NtpUpdateSource code, bool isSuccess,
                                     ntpRetryInterval_;
                 break;
             default:
-                TIME_HILOGE(TIME_MODULE_SERVICE, "Error state, code:%{public}d", code);
-                return;
+                // Unknown source: fall back to a conservative retry instead of letting the
+                // periodic NTP refresh chain die silently. Keep the current interval (already
+                // capped at MAX) so the next trigger stays close to the previous schedule.
+                TIME_HILOGE(TIME_MODULE_SERVICE, "Error state, code:%{public}d, retry at current interval", code);
+                break;
         }
     }
     if (timerId_ == 0) {
@@ -315,19 +357,21 @@ void NtpUpdateTime::RefreshNextTriggerTime(NtpUpdateSource code, bool isSuccess,
 
 bool NtpUpdateTime::CheckStatus()
 {
+    std::lock_guard<std::mutex> lock(autoTimeInfoMutex_);
     return autoTimeInfo_.status == AUTO_TIME_STATUS_ON;
 }
 
 bool NtpUpdateTime::IsValidNITZTime()
 {
-    if (nitzUpdateTimeMilli_ == 0) {
+    auto nitzUpdateTimeMilli = nitzUpdateTimeMilli_.load(std::memory_order_relaxed);
+    if (nitzUpdateTimeMilli == 0) {
         return false;
     }
     int64_t bootTimeNano = static_cast<int64_t>(steady_clock::now().time_since_epoch().count());
     int64_t bootTimeMilli = bootTimeNano / NANO_TO_MILLISECOND;
     TIME_HILOGI(TIME_MODULE_SERVICE, "nitz update time:%{public}" PRIu64 " currentTime:%{public}" PRId64 "",
-        nitzUpdateTimeMilli_, bootTimeMilli);
-    return (bootTimeMilli - static_cast<int64_t>(nitzUpdateTimeMilli_)) < HALF_DAY_TO_MILLISECOND;
+        nitzUpdateTimeMilli, bootTimeMilli);
+    return (bootTimeMilli - static_cast<int64_t>(nitzUpdateTimeMilli)) < HALF_DAY_TO_MILLISECOND;
 }
 
 void NtpUpdateTime::Stop()
@@ -364,8 +408,11 @@ void NtpUpdateTime::ChangeNtpServerCallback(const char *key, const char *value, 
         TIME_HILOGW(TIME_MODULE_SERVICE, "No found ntp server from system parameter");
         return;
     }
-    autoTimeInfo_.ntpServer = ntpServer;
-    autoTimeInfo_.ntpServerSpec = ntpServerSpec;
+    {
+        std::lock_guard<std::mutex> lock(autoTimeInfoMutex_);
+        autoTimeInfo_.ntpServer = ntpServer;
+        autoTimeInfo_.ntpServerSpec = ntpServerSpec;
+    }
     NtpUpdateTime::GetInstance().SetSystemTime(NtpUpdateSource::NTP_SERVER_CHANGE);
 }
 
@@ -385,13 +432,16 @@ void NtpUpdateTime::ChangeAutoTimeCallback(const char *key, const char *value, v
         TIME_HILOGE(TIME_MODULE_SERVICE, "incorrect value:%{public}s", value);
         return;
     }
-    autoTimeInfo_.status = std::string(value);
+    {
+        std::lock_guard<std::mutex> lock(autoTimeInfoMutex_);
+        autoTimeInfo_.status = std::string(value);
+    }
     NtpUpdateTime::GetInstance().SetSystemTime(NtpUpdateSource::AUTO_TIME_CHANGE);
 }
 
 uint64_t NtpUpdateTime::GetNITZUpdateTime()
 {
-    return static_cast<uint64_t>(lastNITZUpdateTime_);
+    return static_cast<uint64_t>(lastNITZUpdateTime_.load(std::memory_order_relaxed));
 }
 } // namespace MiscServices
 } // namespace OHOS

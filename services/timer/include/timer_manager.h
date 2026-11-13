@@ -20,6 +20,7 @@
 #include <thread>
 #include <cinttypes>
 #include <cstdint>
+#include <unordered_set>
 
 #include "batch.h"
 #include "timer_handler.h"
@@ -77,6 +78,8 @@ public:
     static TimerManager* GetInstance();
     #ifdef SET_AUTO_REBOOT_ENABLE
     std::vector<std::string> GetPowerOnApps();
+    int32_t SetPowerOnTimerEnabledByName(const std::string &name, bool enable);
+    bool IsPowerOnTimerDisabled(uint64_t timerId);
     #ifdef CALLBACK_AUTOBOOT_ENABLE
     void ShutDownReschedulePowerOnTimer();
     #endif
@@ -117,6 +120,7 @@ private:
     int32_t StopTimerInner(uint64_t timerNumber, bool needDestroy);
     int32_t StopTimerInnerLocked(bool needDestroy, uint64_t timerNumber, bool &needRecover);
     void UpdateOrDeleteDatabase(bool needDestroy, uint64_t timerNumber, bool needRecover);
+    void InsertTimerToDatabase(std::shared_ptr<TimerEntry> timerInfo, TimerPara &paras, std::string bundleName);
     #ifdef MULTI_ACCOUNT_ENABLE
     int32_t CheckUserIdForNotify(const std::shared_ptr<TimerInfo> &timer);
     #endif
@@ -141,11 +145,17 @@ private:
     void DecreaseTimerCount(int uid);
     void CheckTimerCount();
     void ShowTimerCountByUid(int count);
-    void AddTimerName(int uid, std::string name, uint64_t timerId);
+    uint64_t AddTimerName(int uid, std::string name, uint64_t timerId, bool &needRecover);
     void DeleteTimerName(int uid, std::string name, uint64_t timerId);
+    void GenerateTimerIdLocked(uint64_t &timerId);
     #ifdef SET_AUTO_REBOOT_ENABLE
     bool IsPowerOnTimer(std::shared_ptr<TimerInfo> timerInfo);
     void DeleteTimerFromPowerOnTimerListById(uint64_t timerId);
+    bool GetNextPowerOnTriggerTimeLocked(int64_t currentTime, std::chrono::milliseconds &setTimePoint);
+    bool EnableAllPowerOnTimersLocked();
+    bool DisableAllPowerOnTimersLocked();
+    bool SetPowerOnTimerEnabledByNameLocked(const std::string &name, bool enable);
+    std::shared_ptr<TimerInfo> BuildTimerInfoFromEntry(const std::shared_ptr<TimerEntry>& entry);
     #ifdef CALLBACK_AUTOBOOT_ENABLE
     void ReschedulePowerOnTimerLocked(bool isShutDown);
     #else
@@ -163,13 +173,18 @@ private:
     std::shared_ptr<TimerHandler> handler_;
     std::unique_ptr<std::thread> alarmThread_;
     std::vector<std::shared_ptr<Batch>> alarmBatches_;
+    // Lock hierarchy (never reversed): entryMapMutex_ -> mutex_.
+    // entryMapMutex_ guards the timer registry (timerEntryMap_/timerNameMap_/timerCount_);
+    // mutex_ guards the scheduling state (alarmBatches_ and batch reschedule). A critical
+    // section holding entryMapMutex_ may additionally acquire mutex_ (see
+    // StopTimerInnerLocked / SetPowerOnTimerEnabledByName / StartTimer), never the reverse.
     std::mutex mutex_;
     std::mutex entryMapMutex_;
     std::mutex timerMapMutex_;
     std::chrono::system_clock::time_point lastTimeChangeClockTime_;
     std::chrono::steady_clock::time_point lastTimeChangeRealtime_;
     static std::mutex instanceLock_;
-    static TimerManager* instance_;
+    static std::atomic<TimerManager*> instance_;
 
     std::vector<std::shared_ptr<TimerInfo>> pendingDelayTimers_;
     // map<timerId, original trigger time> for delayed timers
@@ -188,6 +203,9 @@ private:
     #ifdef SET_AUTO_REBOOT_ENABLE
     std::vector<std::shared_ptr<TimerInfo>> powerOnTriggerTimerList_;
     std::vector<std::string> powerOnApps_;
+    // In-memory registry of power-on timer ids disabled for this run cycle only
+    // (ADR-2/ADR-3): not persisted; cleared on service/device restart.
+    std::unordered_set<uint64_t> disabledPowerOnTimerIds_;
     #endif
     #ifdef POWER_MANAGER_ENABLE
     std::mutex runningLockMutex_;
