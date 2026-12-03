@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021 Huawei Device Co., Ltd.
+ * Copyright (c) 2026 Huawei Device Co., Ltd.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -13,9 +13,9 @@
  * limitations under the License.
  */
 
-#ifndef LXJ_TIME_SERVICE_FUZZER_H
-#define LXJ_TIME_SERVICE_FUZZER_H
+#ifndef TEST_FUZZTEST_TIMESERVICECLIENT_FUZZER_H
+#define TEST_FUZZTEST_TIMESERVICECLIENT_FUZZER_H
 
-#define FUZZ_PROJECT_NAME "LXJTimeService_fuzzer"
+#define FUZZ_PROJECT_NAME "timeserviceclient_fuzzer"
 
-#endif // LXJ_TIME_SERVICE_FUZZER_H
+#endif // TEST_FUZZTEST_TIMESERVICECLIENT_FUZZER_H

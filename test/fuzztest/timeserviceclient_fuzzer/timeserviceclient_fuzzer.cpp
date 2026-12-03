@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021 Huawei Device Co., Ltd.
+ * Copyright (c) 2026 Huawei Device Co., Ltd.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -13,7 +13,7 @@
  * limitations under the License.
  */
 
-#include "LXJTimeService_fuzzer.h"
+#include "timeserviceclient_fuzzer.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -37,10 +37,10 @@ constexpr size_t MAX_COLLECTION_SIZE = 16;
 constexpr int MAX_TIMER_TYPE = 0x1F;
 constexpr uint64_t MAX_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
-class LXJTimerInfo final : public ITimerInfo {
+class FuzzTimerInfo final : public ITimerInfo {
 public:
-    LXJTimerInfo() = default;
-    ~LXJTimerInfo() override = default;
+    FuzzTimerInfo() = default;
+    ~FuzzTimerInfo() override = default;
 
     void SetType(const int &type) override
     {
@@ -71,9 +71,9 @@ std::string ConsumeName(FuzzedDataProvider &provider)
     return provider.ConsumeRandomLengthString(MAX_STRING_LENGTH);
 }
 
-std::shared_ptr<LXJTimerInfo> ConsumeTimerInfo(FuzzedDataProvider &provider)
+std::shared_ptr<FuzzTimerInfo> ConsumeTimerInfo(FuzzedDataProvider &provider)
 {
-    auto timerInfo = std::make_shared<LXJTimerInfo>();
+    auto timerInfo = std::make_shared<FuzzTimerInfo>();
     timerInfo->SetType(provider.ConsumeIntegralInRange<int>(0, MAX_TIMER_TYPE));
     timerInfo->SetRepeat(provider.ConsumeBool());
     timerInfo->SetDisposable(provider.ConsumeBool());
@@ -109,7 +109,9 @@ std::unordered_map<std::string, uint32_t> ConsumePolicyMap(FuzzedDataProvider &p
     std::unordered_map<std::string, uint32_t> policyMap;
     size_t count = provider.ConsumeIntegralInRange<size_t>(0, MAX_COLLECTION_SIZE);
     for (size_t i = 0; i < count; ++i) {
-        policyMap.emplace(ConsumeName(provider), provider.ConsumeIntegral<uint32_t>());
+        std::string name = ConsumeName(provider);
+        uint32_t policy = provider.ConsumeIntegral<uint32_t>();
+        policyMap.emplace(name, policy);
     }
     return policyMap;
 }
@@ -169,7 +171,9 @@ void FuzzTimerPolicyApis(FuzzedDataProvider &provider, const sptr<TimeServiceCli
     uint32_t interval = provider.ConsumeIntegral<uint32_t>();
     uint32_t delta = provider.ConsumeIntegral<uint32_t>();
     client->AdjustTimer(isAdjust, interval, delta);
-    client->SetTimerExemption(ConsumeNameSet(provider), provider.ConsumeBool());
+    std::unordered_set<std::string> exemptNames = ConsumeNameSet(provider);
+    bool isExemption = provider.ConsumeBool();
+    client->SetTimerExemption(exemptNames, isExemption);
     client->SetAdjustPolicy(ConsumePolicyMap(provider));
     client->ResetAllProxy();
 }

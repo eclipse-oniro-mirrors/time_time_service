@@ -141,7 +141,7 @@
         "//base/time/time_service/test/fuzztest/timerinfo_state_fuzzer:fuzztest",
         "//base/time/time_service/test/fuzztest/timepermission_auth_fuzzer:fuzztest",
         "//base/time/time_service/test/fuzztest/timerproxy_state_fuzzer:fuzztest",
-        "//base/time/time_service/test/fuzztest/LXJTimeService_fuzzer:fuzztest"
+        "//base/time/time_service/test/fuzztest/timeserviceclient_fuzzer:fuzztest"
       ]
     }
   }

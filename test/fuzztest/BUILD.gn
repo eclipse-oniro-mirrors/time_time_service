@@ -19,5 +19,6 @@ group("fuzztest") {
   deps = [
     "timemanager_fuzzer:fuzztest",
     "timeservice_fuzzer:fuzztest",
+    "timeserviceclient_fuzzer:fuzztest",
   ]
 }
