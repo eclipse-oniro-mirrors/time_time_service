@@ -22,6 +22,7 @@
 #include <sys/ioctl.h>
 #include <sys/timerfd.h>
 
+#include "identity.h"
 #include "iservice_registry.h"
 #include "ntp_update_time.h"
 #include "ntp_trusted_time.h"
@@ -483,13 +484,14 @@ int32_t TimeSystemAbility::CreateTimer(const std::shared_ptr<ITimerInfo> &timerO
     if (timerOptions->wantAgent != nullptr) {
         type = DatabaseType::STORE;
     }
-    int uid = IPCSkeleton::GetCallingUid();
+    // Application identity.
+    int appUid = IdentityHelper::GetCallingAppUid();
     int pid = IPCSkeleton::GetCallingPid();
     struct TimerPara paras {};
     ParseTimerPara(timerOptions, paras);
     int32_t res = CheckTimerPara(type, paras);
     if (res != E_TIME_OK) {
-        TIME_HILOGE(TIME_MODULE_SERVICE, "check para err:%{public}d,uid:%{public}d", res, uid);
+        TIME_HILOGE(TIME_MODULE_SERVICE, "check para err:%{public}d,appUid:%{public}d", res, appUid);
         return res;
     }
     auto timerManager = TimerManager::GetInstance();
@@ -505,7 +507,7 @@ int32_t TimeSystemAbility::CreateTimer(const std::shared_ptr<ITimerInfo> &timerO
         paras.flag &= ~ITimerManager::TimerFlag::IDLE_UNTIL;
     }
     return timerManager->CreateTimer(paras, callbackFunc, timerOptions->wantAgent,
-                                     uid, pid, timerId, type);
+                                     appUid, pid, timerId, type);
 }
 
 int32_t TimeSystemAbility::CreateTimer(TimerPara &paras, std::function<int32_t (const uint64_t)> callback,
@@ -628,6 +630,7 @@ bool TimeSystemAbility::SetRealTime(int64_t time)
     // validity, see S-08). WARN level with plaintext uid/pid is intentional so that time
     // tampering is attributable to the caller in production logs. Do not downgrade to DEBUG
     // (would lose audit) or privatize uid/pid (would defeat attribution).
+    // System/process-level determination.
     TIME_HILOGW(TIME_MODULE_SERVICE,
         "Before Current Time:%{public}s"
         " Set time:%{public}s"
@@ -705,6 +708,7 @@ int32_t TimeSystemAbility::SetTimeInner(int64_t time, int8_t apiVersion)
 #ifdef HIDUMPER_ENABLE
 int TimeSystemAbility::Dump(int fd, const std::vector<std::u16string> &args)
 {
+    // System/process-level determination.
     int uid = static_cast<int>(IPCSkeleton::GetCallingUid());
     const int maxUid = 10000;
     if (uid > maxUid) {
@@ -1089,7 +1093,7 @@ int32_t TimeSystemAbility::ProxyTimer(int32_t uid, const std::vector<int>& pidLi
         return E_TIME_PARAMETERS_INVALID;
     }
     if (uid < 0) {
-        TIME_HILOGE(TIME_MODULE_SERVICE, "Error uid:%{public}d", uid);
+        TIME_HILOGE(TIME_MODULE_SERVICE, "Error appUid:%{public}d", uid);
         return E_TIME_PARAMETERS_INVALID;
     }
     for (auto pid : pidList) {
@@ -1321,7 +1325,14 @@ void TimeSystemAbility::RecoverTimerFromDb(const std::string &tableName, bool au
         } else {
             TIME_HILOGI(TIME_MODULE_SERVICE, "%{public}s result rows count:%{public}d",
                 tableName.c_str(), count);
-            RecoverTimerInner(resultSet, autoRestore);
+            // Ownership transfer: RecoverTimerInner materializes the rows, then
+            // resets this (last) shared_ptr to drop the in-flight DB reference
+            // BEFORE calling into TimerManager. If it merely cleared its own
+            // by-value copy, this caller's copy would keep the reference alive
+            // across those calls and the CORRUPT-recovery deadlock described in
+            // RecoverTimerInner would remain reachable.
+            RecoverTimerInner(std::move(resultSet), autoRestore);
+            return;
         }
     }
     if (resultSet != nullptr) {
@@ -1358,7 +1369,7 @@ std::shared_ptr<TimerEntry> TimeSystemAbility::GetEntry(cJSON* obj, bool autoRes
     auto wantAgent = OHOS::AbilityRuntime::WantAgent::WantAgentHelper::FromString(item->valuestring);
     item = cJSON_GetObjectItem(obj, "uid");
     if (!cjson.IsNumber(item)) return nullptr;
-    int uid = item->valueint;
+    int appUid = item->valueint;
     item = cJSON_GetObjectItem(obj, "pid");
     if (!cjson.IsNumber(item)) return nullptr;
     int pid = item->valueint;
@@ -1366,7 +1377,7 @@ std::shared_ptr<TimerEntry> TimeSystemAbility::GetEntry(cJSON* obj, bool autoRes
     if (!cjson.IsString(item)) return nullptr;
     auto bundleName = item->valuestring;
     return std::make_shared<TimerEntry>(TimerEntry {name, timerId, type, windowLength, interval, flag, autoRestore,
-                                                    nullptr, wantAgent, uid, pid, bundleName});
+                                                    nullptr, wantAgent, appUid, pid, bundleName});
 }
 
 #ifdef RDB_ENABLE
@@ -1381,7 +1392,7 @@ void TimeSystemAbility::CjsonIntoDatabase(cJSON* resultSet, bool autoRestore, co
             continue;
         }
         if (timerInfo->wantAgent == nullptr) {
-            TIME_HILOGE(TIME_MODULE_SERVICE, "wantAgent is nullptr, uid=%{public}d, id=%{public}" PRId64 "",
+            TIME_HILOGE(TIME_MODULE_SERVICE, "wantAgent is nullptr, appUid=%{public}d, id=%{public}" PRId64 "",
                 timerInfo->uid, timerInfo->id);
             continue;
         }
@@ -1404,6 +1415,7 @@ void TimeSystemAbility::CjsonIntoDatabase(cJSON* resultSet, bool autoRestore, co
         insertValues.PutInt("flag", timerInfo->flag);
         insertValues.PutLong("windowLength", timerInfo->windowLength);
         insertValues.PutLong("interval", timerInfo->interval);
+        // uid = application identity.
         insertValues.PutInt("uid", timerInfo->uid);
         insertValues.PutString("bundleName", timerInfo->bundleName);
         insertValues.PutString("wantAgent",
@@ -1419,15 +1431,27 @@ void TimeSystemAbility::CjsonIntoDatabase(cJSON* resultSet, bool autoRestore, co
 
 void TimeSystemAbility::RecoverTimerInner(std::shared_ptr<OHOS::NativeRdb::ResultSet> resultSet, bool autoRestore)
 {
-    auto timerManager = TimerManager::GetInstance();
-    if (timerManager == nullptr) {
-        return;
-    }
+    // Materialize all rows BEFORE touching TimerManager: the ResultSet keeps an
+    // in-flight reference on TimeDatabase (WrapResult binds it to the shared_ptr
+    // lifetime), while ReCreateTimer/StartTimer take entryMapMutex_. If another
+    // thread holds entryMapMutex_ and hits E_SQLITE_CORRUPT, RecoverDataBase waits
+    // on storeMutex_ until inFlight_ drops to zero; holding the ResultSet here while
+    // blocking on entryMapMutex_ would deadlock the SA permanently (review §4.2.1).
+    // The shared_ptr is passed by value and must be the caller's LAST reference:
+    // the reset() below then drops the in-flight reference before TimerManager runs.
+    struct RecoverRow {
+        uint64_t timerId;
+        std::shared_ptr<TimerEntry> timerInfo;
+        uint8_t state;
+        uint64_t triggerTime;
+    };
+    std::vector<RecoverRow> rows;
     do {
-        auto timerId = static_cast<uint64_t>(GetLong(resultSet, COLUMN_INDEX_TIMER_ID));
-        auto timerInfo = std::make_shared<TimerEntry>(TimerEntry {
+        RecoverRow row;
+        row.timerId = static_cast<uint64_t>(GetLong(resultSet, COLUMN_INDEX_TIMER_ID));
+        row.timerInfo = std::make_shared<TimerEntry>(TimerEntry {
             GetString(resultSet, COLUMN_INDEX_NAME),
-            timerId,
+            row.timerId,
             GetInt(resultSet, COLUMN_INDEX_TYPE),
             static_cast<uint64_t>(GetLong(resultSet, COLUMN_INDEX_WINDOW_LENGTH)),
             static_cast<uint64_t>(GetLong(resultSet, COLUMN_INDEX_INTERVAL)),
@@ -1442,18 +1466,28 @@ void TimeSystemAbility::RecoverTimerInner(std::shared_ptr<OHOS::NativeRdb::Resul
             GetInt(resultSet, COLUMN_INDEX_PID),
             GetString(resultSet, COLUMN_INDEX_BUNDLE_NAME)
         });
-        if (timerInfo->wantAgent == nullptr) {
-            TIME_HILOGE(TIME_MODULE_SERVICE, "wantAgent is nullptr, uid=%{public}d, id=%{public}" PRId64 "",
-                timerInfo->uid, timerInfo->id);
+        row.state = static_cast<uint8_t>(GetInt(resultSet, COLUMN_INDEX_STATE));
+        row.triggerTime = static_cast<uint64_t>(GetLong(resultSet, COLUMN_INDEX_TRIGGER_TIME));
+        rows.push_back(std::move(row));
+    } while (resultSet->GoToNextRow() == OHOS::NativeRdb::E_OK);
+    resultSet->Close();
+    resultSet.reset();
+
+    auto timerManager = TimerManager::GetInstance();
+    if (timerManager == nullptr) {
+        return;
+    }
+    for (auto &row : rows) {
+        if (row.timerInfo->wantAgent == nullptr) {
+            TIME_HILOGE(TIME_MODULE_SERVICE, "wantAgent is nullptr, appUid=%{public}d, id=%{public}" PRId64 "",
+                row.timerInfo->uid, row.timerInfo->id);
             continue;
         }
-        timerManager->ReCreateTimer(timerId, timerInfo);
-        auto state = static_cast<uint8_t>(GetInt(resultSet, COLUMN_INDEX_STATE));
-        if (state == 1) {
-            auto triggerTime = static_cast<uint64_t>(GetLong(resultSet, COLUMN_INDEX_TRIGGER_TIME));
-            timerManager->StartTimer(timerId, triggerTime);
+        timerManager->ReCreateTimer(row.timerId, row.timerInfo);
+        if (row.state == 1) {
+            timerManager->StartTimer(row.timerId, row.triggerTime);
         }
-    } while (resultSet->GoToNextRow() == OHOS::NativeRdb::E_OK);
+    }
 }
 
 #else
@@ -1473,7 +1507,7 @@ void TimeSystemAbility::RecoverTimerInnerCjson(cJSON* resultSet, bool autoRestor
             return;
         }
         if (timerInfo->wantAgent == nullptr) {
-            TIME_HILOGE(TIME_MODULE_SERVICE, "wantAgent is nullptr, uid=%{public}d, id=%{public}" PRId64 "",
+            TIME_HILOGE(TIME_MODULE_SERVICE, "wantAgent is nullptr, appUid=%{public}d, id=%{public}" PRId64 "",
                 timerInfo->uid, timerInfo->id);
             continue;
         }

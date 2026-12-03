@@ -54,7 +54,14 @@ void TimeZoneInfo::Init()
     if (!SetTimezone(value)) {
         TIME_HILOGE(TIME_MODULE_SERVICE, "Init Set kernel failed");
     }
-    curTimezoneId_ = value;
+    {
+        // Every read/write of curTimezoneId_ must hold timezoneMutex_, matching
+        // SetTimezone/GetTimezone. Init() currently runs before the service is
+        // published, but keeping the lock discipline keeps this safe against any
+        // concurrent or future caller.
+        std::lock_guard<std::mutex> lock(timezoneMutex_);
+        curTimezoneId_ = value;
+    }
     TIME_HILOGD(TIME_MODULE_SERVICE, "Timezone value:%{public}s", value);
 }
 
@@ -65,6 +72,7 @@ bool TimeZoneInfo::SetTimezone(const std::string &timezoneId)
         TIME_HILOGI(TIME_MODULE_SERVICE, "Same Timezone has been set");
         return true;
     }
+    // Calling uid attribution event.
     TIME_HILOGW(TIME_MODULE_SERVICE, "Set timezone :%{public}s, Current timezone :%{public}s, uid:%{public}d",
         timezoneId.c_str(), curTimezoneId_.c_str(), IPCSkeleton::GetCallingUid());
     std::string setTimeZone;

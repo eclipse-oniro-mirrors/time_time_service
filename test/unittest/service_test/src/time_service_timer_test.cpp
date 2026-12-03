@@ -1488,6 +1488,9 @@ HWTEST_F(TimeServiceTimerTest, CreateTimer009, TestSize.Level1)
     struct timeval currentTime {
     };
     gettimeofday(&currentTime, NULL);
+    // Remember the pre-case wall clock so the case can restore it afterwards
+    // (the one-day jump below must not leave the device clock ahead).
+    int64_t beforeTime = currentTime.tv_sec * 1000 + currentTime.tv_usec / 1000;
     // Set the time to one day later
     int64_t time = (currentTime.tv_sec + 86400) * 1000 + currentTime.tv_usec / 1000;
     TIME_HILOGI(TIME_MODULE_CLIENT, "Time now : %{public}" PRId64 "", time);
@@ -1514,6 +1517,10 @@ HWTEST_F(TimeServiceTimerTest, CreateTimer009, TestSize.Level1)
     ret = TimeServiceClient::GetInstance()->StopTimer(timerId);
     EXPECT_TRUE(ret);
     ret = TimeServiceClient::GetInstance()->DestroyTimer(timerId);
+    EXPECT_TRUE(ret);
+    // Restore the wall clock to the pre-case value (while the permission is
+    // still held, before DeletePermission).
+    ret = TimeServiceClient::GetInstance()->SetTime(beforeTime);
     EXPECT_TRUE(ret);
     DeletePermission();
 }
@@ -3244,6 +3251,27 @@ HWTEST_F(TimeServiceTimerTest, CheckUserIdForNotify001, TestSize.Level0)
     timerInfo = std::make_shared<TimerInfo>("", TIMER_ID, 0, duration, timePoint, duration, timePoint, duration,
                                                  nullptr, nullptr, 0, false, 0, 0, "");
     res = TimerManager::GetInstance()->CheckUserIdForNotify(timerInfo);
+    EXPECT_EQ(res, E_TIME_OK);
+}
+
+/**
+ * @tc.name: CheckUserIdForNotify002
+ * @tc.desc: Test CheckUserIdForNotify with system-level user ids below START_USER_ID
+ * @tc.precon: TimerManager instance is available and multi-account feature is enabled
+ * @tc.step: 1. Create timer owned by user 1 (U1 uid segment, 200000)
+ *           2. Verify CheckUserIdForNotify returns success without foreground query
+ * @tc.expect: Timers of system-level users (localId < 100) always pass the check
+ * @tc.type: FUNC
+ * @tc.require: issue#843
+ * @tc.level: level0
+ */
+HWTEST_F(TimeServiceTimerTest, CheckUserIdForNotify002, TestSize.Level0)
+{
+    auto duration = std::chrono::milliseconds::zero();
+    auto timePoint = std::chrono::steady_clock::now();
+    auto timerInfo = std::make_shared<TimerInfo>("", TIMER_ID, 0, duration, timePoint, duration, timePoint, duration,
+                                                 nullptr, nullptr, 0, false, 200000, 0, "");
+    auto res = TimerManager::GetInstance()->CheckUserIdForNotify(timerInfo);
     EXPECT_EQ(res, E_TIME_OK);
 }
 #endif

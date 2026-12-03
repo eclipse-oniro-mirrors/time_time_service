@@ -19,6 +19,7 @@
 #include <algorithm>
 #include "timer_manager.h"
 
+#include "identity.h"
 #include "time_file_utils.h"
 #include "timer_proxy.h"
 #include "time_tick_notify.h"
@@ -43,6 +44,7 @@
 
 #ifdef MULTI_ACCOUNT_ENABLE
 #include "os_account.h"
+#include "os_account_constants.h"
 #include "os_account_manager.h"
 #endif
 
@@ -54,7 +56,7 @@ using namespace AbilityRuntime::WantAgent;
 
 namespace {
 constexpr uint32_t TIME_CHANGED_BITS = 16;
-constexpr uint32_t TIME_CHANGED_MASK = 1 << TIME_CHANGED_BITS;
+constexpr uint32_t TIME_CHANGED_MASK = 1u << TIME_CHANGED_BITS;
 constexpr int ONE_THOUSAND = 1000;
 constexpr int NANO_TO_SECOND =  1000000000;
 constexpr int WANTAGENT_CODE_ELEVEN = 11;
@@ -84,7 +86,6 @@ static const std::vector<std::string> ALL_DATA = { "timerId", "type", "flag", "w
 #endif
 
 #ifdef MULTI_ACCOUNT_ENABLE
-constexpr int SYSTEM_USER_ID  = 0;
 constexpr const char* TIMER_ACROSS_ACCOUNTS = "persist.time.timer_across_accounts";
 #endif
 
@@ -196,6 +197,7 @@ OHOS::NativeRdb::ValuesBucket GetInsertValues(std::shared_ptr<TimerEntry> timerI
     insertValues.PutInt("flag", paras.flag);
     insertValues.PutLong("windowLength", paras.windowLength);
     insertValues.PutLong("interval", paras.interval);
+    // uid = application identity.
     insertValues.PutInt("uid", timerInfo->uid);
     insertValues.PutString("bundleName", timerInfo->bundleName);
     insertValues.PutString("wantAgent",
@@ -211,49 +213,53 @@ OHOS::NativeRdb::ValuesBucket GetInsertValues(std::shared_ptr<TimerEntry> timerI
 // needs to acquire the lock `entryMapMutex_` before calling this method
 // Returns the old timerId that was replaced by the new one (0 if no replacement happened).
 // When a replacement happens, needRecover is set to the replaced timer's recover-on-reboot flag so
-// the caller can call UpdateOrDeleteDatabase for the returned id outside the lock, avoiding holding
-// entryMapMutex_ during SQLite/JSON file I/O.
+// the caller can call UpdateOrDeleteDatabase for the returned id within the same
+// entryMapMutex_ critical section, keeping the in-memory replacement and its DB Delete atomic
+// with concurrent CreateTimer/DestroyTimer database writes.
+// Internal map keyed by appUid (application identity).
 // 0 is a safe "no replacement" sentinel: CreateTimer forces timerId to a non-zero random
 // value when the caller passes 0, so timerNameMap_ never stores 0 and a returned 0 can
 // never alias a real replaced timer.
-uint64_t TimerManager::AddTimerName(int uid, std::string name, uint64_t timerId, bool &needRecover)
+uint64_t TimerManager::AddTimerName(int appUid, std::string name, uint64_t timerId, bool &needRecover)
 {
     needRecover = false;
-    if (timerNameMap_.find(uid) == timerNameMap_.end() || timerNameMap_[uid].find(name) == timerNameMap_[uid].end()) {
-        timerNameMap_[uid][name] = timerId;
+    if (timerNameMap_.find(appUid) == timerNameMap_.end() ||
+        timerNameMap_[appUid].find(name) == timerNameMap_[appUid].end()) {
+        timerNameMap_[appUid][name] = timerId;
         TIME_SIMPLIFY_HILOGI(TIME_MODULE_SERVICE, "%{public}s:%{public}" PRId64 "", name.c_str(), timerId);
         return 0;
     }
-    auto oldTimerId = timerNameMap_[uid][name];
+    auto oldTimerId = timerNameMap_[appUid][name];
     if (timerId != oldTimerId) {
         StopTimerInnerLocked(true, oldTimerId, needRecover);
-        timerNameMap_[uid][name] = timerId;
+        timerNameMap_[appUid][name] = timerId;
         TIME_HILOGW(TIME_MODULE_SERVICE, "create:%{public}" PRId64 " name:%{public}s in %{public}d already exist "
-            "destory:%{public}" PRId64 "", timerId, name.c_str(), uid, oldTimerId);
+            "destory:%{public}" PRId64 "", timerId, name.c_str(), appUid, oldTimerId);
         return oldTimerId;
     }
     return 0;
 }
 
 // needs to acquire the lock `entryMapMutex_` before calling this method
-void TimerManager::DeleteTimerName(int uid, std::string name, uint64_t timerId)
+// Internal map keyed by appUid (application identity).
+void TimerManager::DeleteTimerName(int appUid, std::string name, uint64_t timerId)
 {
-    auto nameIter = timerNameMap_.find(uid);
+    auto nameIter = timerNameMap_.find(appUid);
     if (nameIter == timerNameMap_.end()) {
-        TIME_HILOGE(TIME_MODULE_SERVICE, "NameMap has no uid %{public}d", uid);
+        TIME_HILOGE(TIME_MODULE_SERVICE, "NameMap has no appUid %{public}d", appUid);
         return;
     }
     auto timerIter = nameIter->second.find(name);
     if (timerIter == nameIter->second.end()) {
-        TIME_HILOGE(TIME_MODULE_SERVICE, "NameMap has no name:%{public}s uid:%{public}d", name.c_str(), uid);
+        TIME_HILOGE(TIME_MODULE_SERVICE, "NameMap has no name:%{public}s appUid:%{public}d", name.c_str(), appUid);
         return;
     }
     if (timerIter->second == timerId) {
-        timerNameMap_[uid].erase(timerIter);
+        timerNameMap_[appUid].erase(timerIter);
         return;
     }
     TIME_HILOGW(TIME_MODULE_SERVICE,
-        "timer %{public}" PRId64 " not exist in map, name:%{public}s uid%{public}d", timerId, name.c_str(), uid);
+        "timer %{public}" PRId64 " not exist in map, name:%{public}s appUid%{public}d", timerId, name.c_str(), appUid);
 }
 
 /**
@@ -291,15 +297,16 @@ void TimerManager::InsertTimerToDatabase(std::shared_ptr<TimerEntry> timerInfo, 
 int32_t TimerManager::CreateTimer(TimerPara &paras,
                                   std::function<int32_t (const uint64_t)> callback,
                                   std::shared_ptr<WantAgent> wantAgent,
-                                  int uid,
+                                  int appUid,
                                   int pid,
                                   uint64_t &timerId,
                                   DatabaseType type)
 {
+    // Application identity.
     TIME_HILOGD(TIME_MODULE_SERVICE,
                 "Create timer:%{public}d windowLength:%{public}" PRId64 "interval:%{public}" PRId64 "flag:%{public}u"
-                "uid:%{public}d pid:%{public}d timerId:%{public}" PRId64 "", paras.timerType, paras.windowLength,
-                paras.interval, paras.flag, IPCSkeleton::GetCallingUid(), IPCSkeleton::GetCallingPid(), timerId);
+                "appUid:%{public}d pid:%{public}d timerId:%{public}" PRId64 "", paras.timerType, paras.windowLength,
+                paras.interval, paras.flag, appUid, pid, timerId);
     std::string bundleName = TimeFileUtils::GetBundleNameByTokenID(IPCSkeleton::GetCallingTokenID());
     if (bundleName.empty()) {
         bundleName = TimeFileUtils::GetNameByPid(IPCSkeleton::GetCallingPid());
@@ -309,26 +316,32 @@ int32_t TimerManager::CreateTimer(TimerPara &paras,
     uint64_t replacedTimerId = 0;
     bool replacedNeedRecover = false;
     {
+        // The map insert and the database writes must be atomic under entryMapMutex_:
+        // performing them outside the lock lets a concurrent DestroyTimer (or a
+        // same-name replacement on another thread) interleave its DB Delete between
+        // the map insert and this DB Insert, leaving an orphan DB row for a timer
+        // that no longer exists in memory (revives after SA restart). This adds one
+        // DB write to the critical section (~0.1ms per row for RDB); timer APIs are
+        // low-QPS system calls, so the serialization cost is acceptable.
         std::lock_guard<std::mutex> lock(entryMapMutex_);
         GenerateTimerIdLocked(timerId);
         timerInfo = std::make_shared<TimerEntry>(TimerEntry {timerName, timerId, paras.timerType, paras.windowLength,
-            paras.interval, paras.flag, paras.autoRestore, std::move(callback), wantAgent, uid, pid, bundleName});
+            paras.interval, paras.flag, paras.autoRestore, std::move(callback), wantAgent, appUid, pid, bundleName});
         auto insertResult = timerEntryMap_.insert(std::make_pair(timerId, timerInfo));
         if (!insertResult.second) {
             TIME_HILOGE(TIME_MODULE_SERVICE, "CreateTimer id:%{public}" PRId64 " already exist", timerId);
         }
-        IncreaseTimerCount(uid);
+        IncreaseTimerCount(appUid);
         if (timerName != "") {
-            replacedTimerId = AddTimerName(uid, timerName, timerId, replacedNeedRecover);
+            replacedTimerId = AddTimerName(appUid, timerName, timerId, replacedNeedRecover);
+        }
+        if (replacedTimerId != 0) {
+            UpdateOrDeleteDatabase(true, replacedTimerId, replacedNeedRecover);
+        }
+        if (type != NOT_STORE) {
+            InsertTimerToDatabase(timerInfo, paras, bundleName);
         }
     }
-    if (replacedTimerId != 0) {
-        UpdateOrDeleteDatabase(true, replacedTimerId, replacedNeedRecover);
-    }
-    if (type == NOT_STORE) {
-        return E_TIME_OK;
-    }
-    InsertTimerToDatabase(timerInfo, paras, bundleName);
     return E_TIME_OK;
 }
 
@@ -352,9 +365,12 @@ void TimerManager::ReCreateTimer(uint64_t timerId, std::shared_ptr<TimerEntry> t
             replacedTimerId = AddTimerName(timerInfo->uid, timerInfo->name, timerId, replacedNeedRecover);
         }
         IncreaseTimerCount(timerInfo->uid);
-    }
-    if (replacedTimerId != 0) {
-        UpdateOrDeleteDatabase(true, replacedTimerId, replacedNeedRecover);
+        if (replacedTimerId != 0) {
+            // Inside the lock for the same atomicity reason as CreateTimer (see
+            // the comment there): keep the in-memory replacement and its DB Delete
+            // from interleaving with a concurrent CreateTimer's DB Insert.
+            UpdateOrDeleteDatabase(true, replacedTimerId, replacedNeedRecover);
+        }
     }
 }
 
@@ -439,28 +455,28 @@ int32_t TimerManager::StartTimerGroup(std::vector<std::pair<uint64_t, uint64_t>>
 }
 #endif
 
-void TimerManager::IncreaseTimerCount(int uid)
+void TimerManager::IncreaseTimerCount(int appUid)
 {
     auto it = std::find_if(timerCount_.begin(), timerCount_.end(),
-        [uid](const std::pair<int32_t, size_t>& pair) {
-            return pair.first == uid;
+        [appUid](const std::pair<int32_t, size_t>& pair) {
+            return pair.first == appUid;
         });
     if (it == timerCount_.end()) {
-        timerCount_.push_back(std::make_pair(uid, 1));
+        timerCount_.push_back(std::make_pair(appUid, 1));
     } else {
         it->second++;
     }
     CheckTimerCount();
 }
 
-void TimerManager::DecreaseTimerCount(int uid)
+void TimerManager::DecreaseTimerCount(int appUid)
 {
     auto it = std::find_if(timerCount_.begin(), timerCount_.end(),
-        [uid](const std::pair<int32_t, size_t>& pair) {
-            return pair.first == uid;
+        [appUid](const std::pair<int32_t, size_t>& pair) {
+            return pair.first == appUid;
         });
     if (it == timerCount_.end()) {
-        TIME_HILOGE(TIME_MODULE_SERVICE, "uid:%{public}d has no timer", uid);
+        TIME_HILOGE(TIME_MODULE_SERVICE, "appUid:%{public}d has no timer", appUid);
     } else {
         it->second--;
     }
@@ -500,13 +516,13 @@ void TimerManager::ShowTimerCountByUid(int count)
     auto limitedSize = (size > TIMER_COUNT_TOP_NUM) ? TIMER_COUNT_TOP_NUM : size;
     int index = 0;
     for (auto it = timerCount_.begin(); it != timerCount_.begin() + limitedSize; ++it) {
-        int uid = it->first;
+        int appUid = it->first;
         int createTimerCount = it->second;
-        uidStr = uidStr + std::to_string(uid) + " ";
+        uidStr = uidStr + std::to_string(appUid) + " ";
         countStr = countStr + std::to_string(createTimerCount) + " ";
-        uidArr[index] = uid;
+        uidArr[index] = appUid;
         createTimerCountArr[index] = createTimerCount;
-        startTimerCountArr[index] = TimerProxy::GetInstance().CountUidTimerMapByUid(uid);
+        startTimerCountArr[index] = TimerProxy::GetInstance().CountUidTimerMapByUid(appUid);
         ++index;
     }
     TimerCountStaticReporter(count, uidArr, createTimerCountArr, startTimerCountArr);
@@ -533,10 +549,17 @@ int32_t TimerManager::StopTimerInner(uint64_t timerNumber, bool needDestroy)
     int32_t ret;
     bool needRecover = false;
     {
+        // The in-memory erase and the DB Delete/Update must be atomic under
+        // entryMapMutex_: outside the lock, a concurrent CreateTimer's DB Insert
+        // (now also inside the lock) or a crash window between the erase and the
+        // DB write leaves a persistent row for a destroyed timer, which revives
+        // after SA restart (state=1 rows) or lingers as a zombie row (state=0).
+        // Timer APIs are low-QPS system calls, so one DB write inside the critical
+        // section is acceptable.
         std::lock_guard<std::mutex> lock(entryMapMutex_);
         ret = StopTimerInnerLocked(needDestroy, timerNumber, needRecover);
+        UpdateOrDeleteDatabase(needDestroy, timerNumber, needRecover);
     }
-    UpdateOrDeleteDatabase(needDestroy, timerNumber, needRecover);
     return ret;
 }
 
@@ -552,7 +575,7 @@ int32_t TimerManager::StopTimerInnerLocked(bool needDestroy, uint64_t timerNumbe
     TimerProxy::GetInstance().EraseTimerFromProxyTimerMap(timerNumber, it->second->uid, it->second->pid);
     needRecover = CheckNeedRecoverOnReboot(it->second->bundleName, it->second->type, it->second->autoRestore);
     if (needDestroy) {
-        auto uid = it->second->uid;
+        auto appUid = it->second->uid;
         auto name = it->second->name;
         timerEntryMap_.erase(it);
         #ifdef SET_AUTO_REBOOT_ENABLE
@@ -565,9 +588,9 @@ int32_t TimerManager::StopTimerInnerLocked(bool needDestroy, uint64_t timerNumbe
             disabledPowerOnTimerIds_.erase(timerNumber);
         }
         #endif
-        DecreaseTimerCount(uid);
+        DecreaseTimerCount(appUid);
         if (name != "") {
-            DeleteTimerName(uid, name, timerNumber);
+            DeleteTimerName(appUid, name, timerNumber);
         }
     }
     return E_TIME_OK;
@@ -602,7 +625,7 @@ void TimerManager::SetHandlerLocked(std::shared_ptr<TimerInfo> alarm)
     TIME_HILOGD(TIME_MODULE_SERVICE, "start id:%{public}" PRId64 "", alarm->id);
     auto bootTimePoint = TimeUtils::GetBootTimeNs();
     if (TimerProxy::GetInstance().IsProxy(alarm->uid, 0)) {
-        TIME_HILOGI(TIME_MODULE_SERVICE, "Timer already proxy, uid=%{public}d id=%{public}" PRId64 "",
+        TIME_HILOGI(TIME_MODULE_SERVICE, "Timer already proxy, appUid=%{public}d id=%{public}" PRId64 "",
             alarm->uid, alarm->id);
         TimerProxy::GetInstance().RecordProxyTimerMap(alarm, false);
         alarm->ProxyTimer(bootTimePoint, milliseconds(TimerProxy::GetInstance().GetProxyDelayTime()));
@@ -764,13 +787,25 @@ void TimerManager::TimerLooper()
     pthread_setname_np(pthread_self(), "timer_loop");
     std::vector<std::shared_ptr<TimerInfo>> triggerList;
     while (runFlag_) {
-        uint32_t result = handler_->WaitForAlarm();
+        int result = handler_->WaitForAlarm();
+        if (result < 0) {
+            // read()/epoll failed. The error may have swallowed a time-change
+            // notification; a full rebatch is idempotent, so degrade to the
+            // time-change path and re-sync timer state with the kernel clock.
+            // Dropping the round (continue) would leave stale whenElapsed
+            // values and missed triggers until the next event arrives.
+            TIME_HILOGE(TIME_MODULE_SERVICE, "WaitForAlarm failed:%{public}d, errno:%{public}d", result, errno);
+            result = static_cast<int>(TIME_CHANGED_MASK);
+        }
+        // result is non-negative here; work with an unsigned copy so the bitwise
+        // mask tests stay on unsigned operands (G.EXP.23-CPP).
+        const uint32_t resultMask = static_cast<uint32_t>(result);
         auto nowRtc = std::chrono::system_clock::now();
         auto nowElapsed = TimeUtils::GetBootTimeNs();
         triggerList.clear();
 
-        if ((result & TIME_CHANGED_MASK) != 0) {
-            TIME_HILOGI(TIME_MODULE_SERVICE, "ret:%{public}u", result);
+        if ((resultMask & TIME_CHANGED_MASK) != 0) {
+            TIME_HILOGI(TIME_MODULE_SERVICE, "ret:%{public}d", result);
             system_clock::time_point lastTimeChangeClockTime;
             system_clock::time_point expectedClockTime;
             std::lock_guard<std::mutex> lock(mutex_);
@@ -787,7 +822,7 @@ void TimerManager::TimerLooper()
             }
         }
 
-        if (result != TIME_CHANGED_MASK) {
+        if (resultMask != TIME_CHANGED_MASK) {
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 TriggerTimersLocked(triggerList, nowElapsed);
@@ -1282,10 +1317,13 @@ int32_t TimerManager::CheckUserIdForNotify(const std::shared_ptr<TimerInfo> &tim
         TIME_HILOGE(TIME_MODULE_SERVICE, "Get foreground account id failed, errcode:%{public}d", getForegroundIdErr);
         return E_TIME_ACCOUNT_ERROR;
     }
-    if (userIdOfTimer == foregroundUserId || userIdOfTimer == SYSTEM_USER_ID) {
+    // System-level users (localId in [0, START_USER_ID)) are always allowed to notify,
+    // e.g. user 0 (admin) and user 1 (U1, gated by os_account_enable_account_1).
+    if (userIdOfTimer == foregroundUserId
+        || userIdOfTimer < AccountSA::Constants::START_USER_ID) {
         return E_TIME_OK;
     } else {
-        TIME_HILOGI(TIME_MODULE_SERVICE, "WA wait switch user, uid:%{public}d, timerId:%{public}" PRId64,
+        TIME_HILOGI(TIME_MODULE_SERVICE, "WA wait switch user, appUid:%{public}d, timerId:%{public}" PRId64,
             timer->uid, timer->id);
         return E_TIME_ACCOUNT_NOT_MATCH;
     }
@@ -1598,7 +1636,7 @@ bool TimerManager::CheckAllowWhileIdle(const std::shared_ptr<TimerInfo> &alarm)
 // needs to acquire the lock `mutex_` before calling this method
 bool TimerManager::AdjustDeliveryTimeBasedOnDeviceIdle(const std::shared_ptr<TimerInfo> &alarm)
 {
-    TIME_HILOGD(TIME_MODULE_SERVICE, "start adjust timer, uid=%{public}d, id=%{public}" PRId64 "",
+    TIME_HILOGD(TIME_MODULE_SERVICE, "start adjust timer, appUid=%{public}d, id=%{public}" PRId64 "",
         alarm->uid, alarm->id);
     if (mPendingIdleUntil_ == alarm) {
         return false;
