@@ -28,6 +28,7 @@ copy_taihe_idl("copy_systemtimer") {
 ohos_taihe("run_taihe") {
   taihe_generated_file_path = "${taihe_generated_file_path_systemtimer}"
   deps = [ ":copy_systemtimer" ]
+  use_ats = true
   outputs = [
     "$taihe_generated_file_path/src/ohos.time_service.systemtimer.ani.cpp",
     "$taihe_generated_file_path/src/ohos.time_service.systemtimer.abi.c",
@@ -79,7 +80,7 @@ taihe_shared_library("systemtimer_taihe_native") {
 
 generate_static_abc("systemtimer_abc") {
   base_url = "$taihe_generated_file_path_systemtimer"
-  files = [ "$taihe_generated_file_path_systemtimer/@ohos.systemTimer.ets" ]
+  files = [ "$taihe_generated_file_path_systemtimer/@ohos.systemTimer.ats" ]
   is_boot_abc = "True"
   device_dst_file = "/system/framework/systemtimer_abc.abc"
   dependencies = [ ":run_taihe" ]

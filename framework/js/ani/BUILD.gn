@@ -58,7 +58,7 @@ ohos_shared_library("systemdatetime_ani") {
 
 generate_static_abc("systemdatetime_abc") {
   base_url = "./ets"
-  files = [ "./ets/@ohos.systemDateTime.ets" ]
+  files = [ "./ets/@ohos.systemDateTime.ats" ]
   dst_file = "$target_out_dir/systemdatetime.abc"
   out_puts = [ "$target_out_dir/systemdatetime.abc" ]
   is_boot_abc = "True"
