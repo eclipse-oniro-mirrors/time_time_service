@@ -59,12 +59,15 @@ ohos_shared_library("systemdatetime") {
     "c_utils:utils",
     "hilog:libhilog",
     "hisysevent:libhisysevent",
+    "icu:shared_icuuc",
     "init:libbegetutil",
     "ipc:ipc_single",
     "napi:ace_napi",
     "samgr:samgr_proxy",
+    "node:node_header_notice",
   ]
   branch_protector_ret = "pac_ret"
+  stack_protector_ret = true
   sanitize = {
     integer_overflow = true
     ubsan = true
@@ -74,6 +77,7 @@ ohos_shared_library("systemdatetime") {
     debug = time_sanitize_debug
   }
   relative_install_dir = "module"
+  version_script = "libsystemdatetime.map"
   subsystem_name = "time"
   part_name = "time_service"
 }

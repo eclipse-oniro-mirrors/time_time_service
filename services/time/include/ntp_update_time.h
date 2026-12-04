@@ -16,6 +16,7 @@
 #ifndef NTP_UPDATE_TIME_H
 #define NTP_UPDATE_TIME_H
 
+#include <atomic>
 #include <mutex>
 
 namespace OHOS {
@@ -64,17 +65,26 @@ private:
     static void ChangeNtpServerCallback(const char *key, const char *value, void *context);
     static std::vector<std::string> SplitNtpAddrs(const std::string &ntpStr);
     static void RefreshNextTriggerTime(NtpUpdateSource code, bool isSuccess, bool isSwitchOpen);
-    bool CheckStatus();
+    static bool CheckStatus();
     void RegisterSystemParameterListener();
     static void ChangeAutoTimeCallback(const char *key, const char *value, void *context);
 
     static AutoTimeInfo autoTimeInfo_;
-    static uint64_t timerId_;
-    uint64_t nitzUpdateTimeMilli_;
+    // Atomic: written by Init() on the SA init thread and read by the param listener
+    // callbacks (RefreshNextTriggerTime runs on the system parameter watcher thread)
+    // with no happens-before edge between them; a plain read is a data race even when
+    // torn 64-bit loads are harmless on the target hardware. Matches the
+    // TimeTickNotify::timerId_ pattern.
+    static std::atomic<uint64_t> timerId_;
+    // Atomic: read by IsValidNITZTime(), written by UpdateNITZSetTime() on the
+    // NITZ broadcast thread. relaxed ordering is sufficient (independent timestamp).
+    std::atomic<uint64_t> nitzUpdateTimeMilli_;
     static int64_t ntpRetryInterval_;
     static std::mutex requestMutex_;
-    int64_t lastNITZUpdateTime_;
+    // Atomic: read by GetNITZUpdateTime(), written by UpdateNITZSetTime().
+    std::atomic<int64_t> lastNITZUpdateTime_;
     static std::mutex ntpRetryMutex_;
+    static std::mutex autoTimeInfoMutex_;
 };
 } // namespace MiscServices
 } // namespace OHOS

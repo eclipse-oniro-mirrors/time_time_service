@@ -30,7 +30,19 @@ constexpr int NANO_TO_SECOND =  1000000000;
 constexpr int64_t ONE_DAY = 86400000;
 // RTC has approximate 2s error per day
 constexpr int64_t MAX_TIME_DRIFT_IN_ONE_DAY = 2000;
+// Keep in sync with interfaces/inner_api/src/ntp/ntp_time_client.cpp
+// (engine VOTE uses the same tolerance value).
 constexpr int64_t MAX_TIME_TOLERANCE_BETWEEN_NTP_SERVERS = 100;
+
+// Report the equivalent NTP_REFRESH event moved out of SNTPClient into the
+// SA side (invariant INV-5: event code/params/trigger unchanged).
+void ReportNtpRefreshEvent(SNTPClient &client)
+{
+    TimeBehaviorReport(ReportEventCode::NTP_REFRESH,
+        std::to_string(client.getOriginTimestamp()) + "|" + std::to_string(client.getReceiveClientTime()),
+        std::to_string(client.getTransmitServerTime()) + "|" + std::to_string(client.getReceiveServerTime()),
+        client.getNtpTime());
+}
 } // namespace
 
 std::mutex NtpTrustedTime::mTimeResultMutex_;
@@ -41,10 +53,15 @@ NtpTrustedTime &NtpTrustedTime::GetInstance()
     return instance;
 }
 
+// Unconditionally accepts the server's result as the new trusted time; only the SNTP
+// request itself can fail. Used only for the operator-configured specific server list
+// (persist.time.ntpserver_specific), whose servers are trusted by configuration.
+// A false return means the SNTP request failed; it is never a drift rejection.
 bool NtpTrustedTime::ForceRefreshTrusted(const std::string &ntpServer)
 {
     SNTPClient client;
     if (client.RequestTime(ntpServer)) {
+        ReportNtpRefreshEvent(client);
         auto timeResult = std::make_shared<TimeResult>(client.getNtpTime(), client.getNtpTimeReference(),
             client.getRoundTripTime() / HALF, ntpServer);
         std::lock_guard<std::mutex> lock(mTimeResultMutex_);
@@ -54,10 +71,18 @@ bool NtpTrustedTime::ForceRefreshTrusted(const std::string &ntpServer)
     return false;
 }
 
+// Validates the server's result against the current trusted time before accepting it:
+// IsTimeResultTrusted pushes the result into the candidate list when no trusted time
+// exists yet, when the cached time is invalid, or when the drift exceeds
+// MAX_TIME_DRIFT_IN_ONE_DAY. A false return therefore mixes two causes: the SNTP request
+// failed, or the result was rejected as untrusted. The two are indistinguishable from the
+// boolean return value; check the logs / candidate list for details. Used for the default
+// server list.
 bool NtpTrustedTime::ForceRefresh(const std::string &ntpServer)
 {
     SNTPClient client;
     if (client.RequestTime(ntpServer)) {
+        ReportNtpRefreshEvent(client);
         auto timeResult = std::make_shared<TimeResult>(client.getNtpTime(), client.getNtpTimeReference(),
             client.getRoundTripTime() / HALF, ntpServer);
         std::lock_guard<std::mutex> lock(mTimeResultMutex_);
@@ -99,13 +124,14 @@ bool NtpTrustedTime::IsTimeResultTrusted(std::shared_ptr<TimeResult> timeResult)
     return true;
 }
 
-int32_t NtpTrustedTime::GetSameTimeResultCount(std::shared_ptr<TimeResult> candidateTimeResult)
+int32_t NtpTrustedTime::GetSameTimeResultCount(std::shared_ptr<TimeResult> candidateTimeResult,
+    const std::vector<std::shared_ptr<TimeResult>> &candidates)
 {
     auto candidateBootTime = candidateTimeResult->GetElapsedRealtimeMillis();
     auto candidateRealTime = candidateTimeResult->GetTimeMillis();
     int count = 0;
-    for (size_t i = 0; i < TimeResultCandidates_.size(); i++) {
-        auto compareTime = TimeResultCandidates_[i]->CurrentTimeMillis(candidateBootTime);
+    for (size_t i = 0; i < candidates.size(); i++) {
+        auto compareTime = candidates[i]->CurrentTimeMillis(candidateBootTime);
         if (std::abs(compareTime - candidateRealTime) < MAX_TIME_TOLERANCE_BETWEEN_NTP_SERVERS) {
             count += 1;
         }
@@ -115,17 +141,27 @@ int32_t NtpTrustedTime::GetSameTimeResultCount(std::shared_ptr<TimeResult> candi
 
 bool NtpTrustedTime::FindBestTimeResult()
 {
-    if (TimeResultCandidates_.size() < TRUSTED_CANDIDATE_MINI_COUNT) {
-        TIME_HILOGW(TIME_MODULE_SERVICE, "candidate < 2");
-        return false;
+    // Snapshot candidates and mTimeResult under lock, then do the time-consuming
+    // work (GetBootTimeMs / TimeBehaviorReport) outside the lock to avoid blocking
+    // high-frequency time queries (CurrentTimeMillis etc.) which may trigger watchdog.
+    std::vector<std::shared_ptr<TimeResult>> candidates;
+    std::shared_ptr<TimeResult> curResult;
+    {
+        std::lock_guard<std::mutex> lock(mTimeResultMutex_);
+        if (TimeResultCandidates_.size() < TRUSTED_CANDIDATE_MINI_COUNT) {
+            TIME_HILOGW(TIME_MODULE_SERVICE, "candidate < 2");
+            return false;
+        }
+        candidates = TimeResultCandidates_;
+        curResult = mTimeResult;
     }
 
     int32_t mostVotedTimeResultCount = 0;
     std::shared_ptr<TimeResult> mostVotedTimeResult;
-    for (size_t i = 0; i < TimeResultCandidates_.size(); i++) {
-        auto timeResult = TimeResultCandidates_[i];
-        int32_t count = GetSameTimeResultCount(TimeResultCandidates_[i]);
-        if (count > static_cast<int32_t>(TimeResultCandidates_.size() / HALF)) {
+    for (size_t i = 0; i < candidates.size(); i++) {
+        auto timeResult = candidates[i];
+        int32_t count = GetSameTimeResultCount(candidates[i], candidates);
+        if (count > static_cast<int32_t>(candidates.size() / HALF)) {
             if (count > mostVotedTimeResultCount) {
                 mostVotedTimeResultCount = count;
                 mostVotedTimeResult = timeResult;
@@ -136,29 +172,25 @@ bool NtpTrustedTime::FindBestTimeResult()
             if (res != E_TIME_OK) {
                 continue;
             }
-            int64_t oldNtpTime;
-            {
-                std::lock_guard<std::mutex> lock(mTimeResultMutex_);
-                oldNtpTime = mTimeResult ? mTimeResult->CurrentTimeMillis(bootTime) : 0;
-            }
+            int64_t oldNtpTime = curResult ? curResult->CurrentTimeMillis(bootTime) : 0;
             TimeBehaviorReport(ReportEventCode::NTP_COMPARE_UNTRUSTED, timeResult->GetNtpServer(),
                 std::to_string(timeResult->GetTimeMillis()), oldNtpTime);
         }
     }
 
+    std::lock_guard<std::mutex> lock(mTimeResultMutex_);
     TimeResultCandidates_.clear();
     if (mostVotedTimeResultCount == 0) {
         TIME_HILOGW(TIME_MODULE_SERVICE, "no best candidate");
         return false;
-    } else {
-        std::lock_guard<std::mutex> lock(mTimeResultMutex_);
-        mTimeResult = mostVotedTimeResult;
-        return true;
     }
+    mTimeResult = mostVotedTimeResult;
+    return true;
 }
 
 void NtpTrustedTime::ClearTimeResultCandidates()
 {
+    std::lock_guard<std::mutex> lock(mTimeResultMutex_);
     TimeResultCandidates_.clear();
 }
 

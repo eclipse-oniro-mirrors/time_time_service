@@ -16,6 +16,7 @@
 #include "napi_system_date_time.h"
 
 #include <new>
+#include <cstdint>
 #include "parameters.h"
 #include "napi_work.h"
 #include "napi_utils.h"
@@ -142,6 +143,39 @@ napi_value NapiSystemDateTime::SetTime(napi_env env, napi_callback_info info)
     return NapiWork::AsyncEnqueue(env, setTimeContext, "SetTime", executor, complete);
 }
 
+void ParseDateValue(napi_env env, napi_value value, ContextBase *ctx, int64_t &time)
+{
+    napi_valuetype valueType = napi_undefined;
+    ctx->status = napi_typeof(env, value, &valueType);
+    CHECK_ARGS_RETURN_VOID(TIME_MODULE_JS_NAPI, ctx, ctx->status == napi_ok,
+        "The type of 'date' must be Date", JsErrorCode::PARAMETER_ERROR);
+    if (valueType == napi_number) {
+        ctx->status = napi_get_value_int64(env, value, &time);
+        CHECK_ARGS_RETURN_VOID(TIME_MODULE_JS_NAPI, ctx, ctx->status == napi_ok,
+            "The type of 'date' must be Date", JsErrorCode::PARAMETER_ERROR);
+        CHECK_ARGS_RETURN_VOID(TIME_MODULE_JS_NAPI, ctx, time >= 0,
+            "date number must >= 0", JsErrorCode::PARAMETER_ERROR);
+        return;
+    }
+    bool hasProperty = false;
+    napi_valuetype resValueType = napi_undefined;
+    napi_has_named_property(env, value, "getTime", &hasProperty);
+    CHECK_ARGS_RETURN_VOID(TIME_MODULE_JS_NAPI, ctx, hasProperty,
+        "The type of 'date' must be Date", JsErrorCode::PARAMETER_ERROR);
+    napi_value getTimeFunc = nullptr;
+    napi_get_named_property(env, value, "getTime", &getTimeFunc);
+    napi_value getTimeResult = nullptr;
+    ctx->status = napi_call_function(env, value, getTimeFunc, 0, nullptr, &getTimeResult);
+    CHECK_ARGS_RETURN_VOID(TIME_MODULE_JS_NAPI, ctx, ctx->status == napi_ok,
+        "The type of 'date' must be Date", JsErrorCode::PARAMETER_ERROR);
+    ctx->status = napi_typeof(env, getTimeResult, &resValueType);
+    CHECK_ARGS_RETURN_VOID(TIME_MODULE_JS_NAPI, ctx, ctx->status == napi_ok,
+        "The type of 'date' must be Date", JsErrorCode::PARAMETER_ERROR);
+    CHECK_ARGS_RETURN_VOID(TIME_MODULE_JS_NAPI, ctx, resValueType == napi_number,
+        "The type of 'date' must be Date", JsErrorCode::PARAMETER_ERROR);
+    ctx->status = napi_get_value_int64(env, getTimeResult, &time);
+}
+
 napi_value NapiSystemDateTime::SetDate(napi_env env, napi_callback_info info)
 {
     struct SetDateContext : public ContextBase {
@@ -155,27 +189,7 @@ napi_value NapiSystemDateTime::SetDate(napi_env env, napi_callback_info info)
     auto inputParser = [env, setDateContext](size_t argc, napi_value *argv) {
         CHECK_ARGS_RETURN_VOID(TIME_MODULE_JS_NAPI, setDateContext, argc >= ARGC_ONE,
             "Mandatory parameters are left unspecified", JsErrorCode::PARAMETER_ERROR);
-        napi_valuetype valueType = napi_undefined;
-        napi_typeof(env, argv[ARGV_FIRST], &valueType);
-        if (valueType == napi_number) {
-            napi_get_value_int64(env, argv[ARGV_FIRST], &setDateContext->time);
-            CHECK_ARGS_RETURN_VOID(TIME_MODULE_JS_NAPI, setDateContext, setDateContext->time >= 0,
-                "date number must >= 0", JsErrorCode::PARAMETER_ERROR);
-        } else {
-            bool hasProperty = false;
-            napi_valuetype resValueType = napi_undefined;
-            napi_has_named_property(env, argv[ARGV_FIRST], "getTime", &hasProperty);
-            CHECK_ARGS_RETURN_VOID(TIME_MODULE_JS_NAPI, setDateContext, hasProperty,
-                "The type of 'date' must be Date", JsErrorCode::PARAMETER_ERROR);
-            napi_value getTimeFunc = nullptr;
-            napi_get_named_property(env, argv[0], "getTime", &getTimeFunc);
-            napi_value getTimeResult = nullptr;
-            napi_call_function(env, argv[0], getTimeFunc, 0, nullptr, &getTimeResult);
-            napi_typeof(env, getTimeResult, &resValueType);
-            CHECK_ARGS_RETURN_VOID(TIME_MODULE_JS_NAPI, setDateContext, resValueType == napi_number,
-                "The type of 'date' must be Date", JsErrorCode::PARAMETER_ERROR);
-            setDateContext->status = napi_get_value_int64(env, getTimeResult, &setDateContext->time);
-        }
+        ParseDateValue(env, argv[ARGV_FIRST], setDateContext, setDateContext->time);
         CHECK_ARGS_RETURN_VOID(TIME_MODULE_JS_NAPI, setDateContext, setDateContext->status == napi_ok,
             "The type of 'date' must be Date", JsErrorCode::PARAMETER_ERROR);
         setDateContext->status = napi_ok;
@@ -521,7 +535,7 @@ napi_value NapiSystemDateTime::GetTimezone(napi_env env, napi_callback_info info
     auto complete = [env, getTimezoneContext](napi_value &output) {
         getTimezoneContext->status = napi_create_string_utf8(env, getTimezoneContext->timezone.c_str(),
             getTimezoneContext->timezone.size(), &output);
-        TIME_HILOGI(TIME_MODULE_JS_NAPI, "%{public}s, ", getTimezoneContext->timezone.c_str());
+        TIME_HILOGD(TIME_MODULE_JS_NAPI, "%{public}s, ", getTimezoneContext->timezone.c_str());
         CHECK_STATUS_RETURN_VOID(TIME_MODULE_JS_NAPI, getTimezoneContext,
             "convert native object to javascript object failed", JsErrorCode::ERROR);
     };
@@ -560,7 +574,7 @@ napi_value NapiSystemDateTime::GetTimezoneSync(napi_env env, napi_callback_info 
 napi_value NapiSystemDateTime::GetAutoTimeStatus(napi_env env, napi_callback_info info)
 {
     struct GetAutoTimeContext : public ContextBase {
-        bool autotime;
+        bool autotime = false;
     };
     auto *getAutoTimeContext = new (std::nothrow) GetAutoTimeContext();
     if (getAutoTimeContext == nullptr) {
@@ -590,7 +604,7 @@ napi_value NapiSystemDateTime::GetAutoTimeStatus(napi_env env, napi_callback_inf
 napi_value NapiSystemDateTime::SetAutoTimeStatus(napi_env env, napi_callback_info info)
 {
     struct SetAutoTimeContext : public ContextBase {
-        bool autotime;
+        bool autotime = false;
     };
     auto *setAutoTimeContext = new (std::nothrow) SetAutoTimeContext();
     if (setAutoTimeContext == nullptr) {
@@ -686,10 +700,18 @@ int32_t NapiSystemDateTime::GetDeviceTime(clockid_t clockId, bool isNano, int64_
         return ERROR;
     }
 
+    auto sec = static_cast<int64_t>(tv.tv_sec);
     if (isNano) {
-        time = tv.tv_sec * SECONDS_TO_NANO + tv.tv_nsec;
+        // Guard against signed int64_t overflow: tv_sec * 1e9 overflows when tv_sec exceeds
+        // ~9.22e9 (year 2262) or is negative (abnormal system time). Reject such inputs.
+        constexpr int64_t NANO_OVERFLOW_THRESHOLD = INT64_MAX / SECONDS_TO_NANO;
+        if (sec < 0 || sec > NANO_OVERFLOW_THRESHOLD) {
+            TIME_HILOGE(TIME_MODULE_SERVICE, "tv_sec overflow:%{public}lld", static_cast<long long>(sec));
+            return ERROR;
+        }
+        time = sec * SECONDS_TO_NANO + tv.tv_nsec;
     } else {
-        time = tv.tv_sec * SECONDS_TO_MILLI + tv.tv_nsec / NANO_TO_MILLI;
+        time = sec * SECONDS_TO_MILLI + tv.tv_nsec / NANO_TO_MILLI;
     }
     return ERROR_OK;
 }

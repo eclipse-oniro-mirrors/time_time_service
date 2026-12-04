@@ -28,17 +28,19 @@ constexpr int UID_PROXY_OFFSET = 32;
 
 IMPLEMENT_SINGLE_INSTANCE(TimerProxy)
 
-uint64_t GetProxyKey(int uid, int pid)
+static const std::string ANCO_EXEMPTION_TAG = "@anco_exemption";
+
+uint64_t GetProxyKey(int appUid, int pid)
 {
-    uint64_t key = (static_cast<uint64_t>(uid) << UID_PROXY_OFFSET) | static_cast<uint64_t>(pid);
+    uint64_t key = (static_cast<uint64_t>(appUid) << UID_PROXY_OFFSET) | static_cast<uint64_t>(pid);
     return key;
 }
 
 std::pair<int, int> ParseProxyKey(uint64_t key)
 {
-    auto uid = static_cast<uint32_t>(key >> UID_PROXY_OFFSET);
+    auto appUid = static_cast<uint32_t>(key >> UID_PROXY_OFFSET);
     auto pid = key & ((static_cast<uint64_t>(1) << UID_PROXY_OFFSET) - 1);
-    return std::make_pair(uid, pid);
+    return std::make_pair(appUid, pid);
 }
 
 int32_t TimerProxy::CallbackAlarmIfNeed(const std::shared_ptr<TimerInfo> &alarm)
@@ -59,15 +61,21 @@ bool TimerProxy::ProxyTimer(int32_t uid, int pid, bool isProxy, bool needRetrigg
     const std::chrono::steady_clock::time_point &now,
     std::function<void(std::shared_ptr<TimerInfo> &alarm, bool needRetrigger)> insertAlarmCallback)
 {
+    if (!insertAlarmCallback) {
+        TIME_HILOGE(TIME_MODULE_SERVICE, "insertAlarmCallback is empty");
+        return false;
+    }
     TIME_HILOGD(TIME_MODULE_SERVICE, "start. pid=%{public}d, isProxy=%{public}u, needRetrigger=%{public}u",
         pid, isProxy, needRetrigger);
 
     std::lock_guard<std::mutex> lockProxy(proxyMutex_);
     if (isProxy) {
+        // Lock order: proxyMutex_ held here; callee acquires uidTimersMutex_ (proxy -> uid).
         UpdateProxyWhenElapsedForProxyTimers(uid, pid, now, insertAlarmCallback, needRetrigger);
         return true;
     }
 
+    // Lock order: proxyMutex_ held here; callee acquires uidTimersMutex_ (proxy -> uid).
     if (!RestoreProxyWhenElapsedForProxyTimers(uid, pid, now, insertAlarmCallback, needRetrigger)) {
         TIME_HILOGE(TIME_MODULE_SERVICE, "Pid%{public}d doesn't exist in the proxy list" PRId64 "", pid);
         return false;
@@ -109,7 +117,7 @@ bool TimerProxy::UpdateAdjustWhenElapsed(const std::chrono::steady_clock::time_p
         return false;
     }
     TIME_HILOGD(TIME_MODULE_SERVICE, "adjust single time id:%{public}" PRId64 ", "
-        "uid:%{public}d, bundleName:%{public}s",
+        "appUid:%{public}d, bundleName:%{public}s",
         timer->id, timer->uid, timer->bundleName.c_str());
     uint32_t policy = 0;
     auto it = adjustPolicyList_.find(timer->bundleName);
@@ -141,8 +149,19 @@ bool TimerProxy::SetTimerExemption(const std::unordered_set<std::string> &nameAr
         }
         return isChanged;
     }
+    for (const auto &name : nameArr) {
+        TIME_HILOGI(TIME_MODULE_SERVICE, "SetTimerExemption, name : %{public}s", name.c_str());
+    }
     adjustExemptionList_.insert(nameArr.begin(), nameArr.end());
     return isChanged;
+}
+
+bool TimerProxy::IsAppInAncoBlackList(std::string appName)
+{
+    if (appName.find(ANCO_EXEMPTION_TAG) != std::string::npos) {
+        return true;
+    }
+    return false;
 }
 
 bool TimerProxy::IsTimerExemption(std::shared_ptr<TimerInfo> timer)
@@ -150,7 +169,7 @@ bool TimerProxy::IsTimerExemption(std::shared_ptr<TimerInfo> timer)
     auto key = timer->bundleName + "|" + timer->name;
     TIME_HILOGD(TIME_MODULE_SERVICE, "key is:%{public}s", key.c_str());
     if ((adjustExemptionList_.find(timer->bundleName) != adjustExemptionList_.end()
-        || adjustExemptionList_.find(key) != adjustExemptionList_.end())
+        || adjustExemptionList_.find(key) != adjustExemptionList_.end() || IsAppInAncoBlackList(timer->name))
         && timer->windowLength == milliseconds::zero()) {
         return true;
     }
@@ -266,14 +285,18 @@ void TimerProxy::RemoveUidTimerMapLocked(const std::shared_ptr<TimerInfo> &alarm
 
 void TimerProxy::RecordProxyTimerMap(const std::shared_ptr<TimerInfo> &alarm, bool isPid)
 {
+    if (alarm == nullptr) {
+        TIME_HILOGE(TIME_MODULE_SERVICE, "alarm is nullptr");
+        return;
+    }
     std::lock_guard<std::mutex> lock(proxyMutex_);
-    auto uid = alarm->uid;
+    auto appUid = alarm->uid;
     auto pid = alarm->pid;
     uint64_t key;
     if (isPid) {
-        key =  GetProxyKey(uid, pid);
+        key =  GetProxyKey(appUid, pid);
     } else {
-        key = GetProxyKey(uid, 0);
+        key = GetProxyKey(appUid, 0);
     }
     auto it = proxyTimers_.find(key);
     if (it != proxyTimers_.end()) {
@@ -328,37 +351,48 @@ void TimerProxy::UpdateProxyWhenElapsedForProxyTimers(int32_t uid, int pid,
     std::function<void(std::shared_ptr<TimerInfo> &alarm, bool needRetrigger)> insertAlarmCallback,
     bool needRetrigger)
 {
+    if (!insertAlarmCallback) {
+        TIME_HILOGE(TIME_MODULE_SERVICE, "insertAlarmCallback is empty");
+        return;
+    }
     uint64_t key = GetProxyKey(uid, pid);
     auto it = proxyTimers_.find(key);
     if (it != proxyTimers_.end()) {
-        TIME_HILOGD(TIME_MODULE_SERVICE, "uid:%{public}d pid:%{public}d is already proxy", uid, pid);
+        TIME_HILOGD(TIME_MODULE_SERVICE, "appUid:%{public}d pid:%{public}d is already proxy", uid, pid);
         return;
     }
     std::lock_guard<std::mutex> lockUidTimers(uidTimersMutex_);
     std::unordered_set<uint64_t> timerSet;
     auto itUidTimersMap = uidTimersMap_.find(uid);
     if (itUidTimersMap == uidTimersMap_.end()) {
-        TIME_HILOGD(TIME_MODULE_SERVICE, "uid:%{public}d in map not found", uid);
+        TIME_HILOGD(TIME_MODULE_SERVICE, "appUid:%{public}d in map not found", uid);
         proxyTimers_[key] = timerSet;
         return;
     }
 
-    for (auto itTimerInfo = itUidTimersMap->second.begin(); itTimerInfo!= itUidTimersMap->second.end();
+    // First pass: collect matching timers without invoking the callback. The callback
+    // (UpdateTimersState -> RemoveUidTimerMapLocked) mutates uidTimersMap_ during iteration
+    // (invalidating itTimerInfo), and the old `break` only handled the first match, leaving the
+    // rest unproxied and registering an empty timerSet. Collect first, invoke after the loop.
+    std::vector<std::shared_ptr<TimerInfo>> matched;
+    for (auto itTimerInfo = itUidTimersMap->second.begin(); itTimerInfo != itUidTimersMap->second.end();
         ++itTimerInfo) {
         if (pid == 0 || pid == itTimerInfo->second->pid) {
-            if (!needRetrigger) {
-                insertAlarmCallback(itTimerInfo->second, false);
-                break;
-            }
-            itTimerInfo->second->ProxyTimer(now, milliseconds(proxyDelayTime_));
-            TIME_HILOGD(TIME_MODULE_SERVICE, "Update proxy WhenElapsed for proxy pid map. "
-                "pid= %{public}d, id=%{public}" PRId64 ", timer whenElapsed=%{public}lld, now=%{public}lld",
-                itTimerInfo->second->pid, itTimerInfo->second->id,
-                itTimerInfo->second->whenElapsed.time_since_epoch().count(),
-                now.time_since_epoch().count());
-            insertAlarmCallback(itTimerInfo->second, true);
-            timerSet.insert(itTimerInfo->first);
+            matched.push_back(itTimerInfo->second);
         }
+    }
+    for (auto &alarm : matched) {
+        if (!needRetrigger) {
+            insertAlarmCallback(alarm, false);
+            continue;
+        }
+        alarm->ProxyTimer(now, milliseconds(proxyDelayTime_));
+        TIME_HILOGD(TIME_MODULE_SERVICE, "Update proxy WhenElapsed for proxy pid map. "
+            "pid= %{public}d, id=%{public}" PRId64 ", timer whenElapsed=%{public}lld, now=%{public}lld",
+            alarm->pid, alarm->id, alarm->whenElapsed.time_since_epoch().count(),
+            now.time_since_epoch().count());
+        insertAlarmCallback(alarm, true);
+        timerSet.insert(alarm->id);
     }
     proxyTimers_[key] = timerSet;
 }
@@ -371,13 +405,13 @@ bool TimerProxy::RestoreProxyWhenElapsed(const int uid, const int pid,
     uint64_t key = GetProxyKey(uid, pid);
     auto itProxy = proxyTimers_.find(key);
     if (itProxy == proxyTimers_.end()) {
-        TIME_HILOGD(TIME_MODULE_SERVICE, "uid:%{public}d pid:%{public}d not in proxy", uid, pid);
+        TIME_HILOGD(TIME_MODULE_SERVICE, "appUid:%{public}d pid:%{public}d not in proxy", uid, pid);
         return false;
     }
     std::lock_guard<std::mutex> lockPidTimers(uidTimersMutex_);
     auto itTimer = uidTimersMap_.find(uid);
     if (uidTimersMap_.find(uid) == uidTimersMap_.end()) {
-        TIME_HILOGD(TIME_MODULE_SERVICE, "uid:%{public}d timer info not found, erase proxy map", uid);
+        TIME_HILOGD(TIME_MODULE_SERVICE, "appUid:%{public}d timer info not found, erase proxy map", uid);
         return true;
     }
 
@@ -416,6 +450,7 @@ void TimerProxy::ResetAllProxyWhenElapsed(const std::chrono::steady_clock::time_
     std::lock_guard<std::mutex> lockProxy(proxyMutex_);
     for (auto it = proxyTimers_.begin(); it != proxyTimers_.end(); ++it) {
         auto resPair = ParseProxyKey(it->first);
+        // Lock order: proxyMutex_ held here; callee acquires uidTimersMutex_ (proxy -> uid).
         RestoreProxyWhenElapsed(resPair.first, resPair.second, now, insertAlarmCallback, true);
     }
     proxyTimers_.clear();
@@ -426,12 +461,12 @@ bool TimerProxy::ShowProxyTimerInfo(int fd, const int64_t now)
 {
     TIME_HILOGD(TIME_MODULE_SERVICE, "start");
     std::lock_guard<std::mutex> lockPidProxy(proxyMutex_);
-    dprintf(fd, "current time %lld\n", now);
+    dprintf(fd, "current time %" PRId64 "\n", now);
     for (auto itProxyPids = proxyTimers_.begin(); itProxyPids != proxyTimers_.end(); ++itProxyPids) {
         auto resPair = ParseProxyKey(itProxyPids->first);
-        dprintf(fd, " - proxy uid = %lu pid = %lu\n", resPair.first, resPair.second);
+        dprintf(fd, " - proxy appUid = %d pid = %d\n", resPair.first, resPair.second);
         for (auto elem : itProxyPids->second) {
-            dprintf(fd, "   * save timer id          = %llu\n", elem);
+            dprintf(fd, "   * save timer id          = %" PRIu64 "\n", elem);
         }
     }
     TIME_HILOGD(TIME_MODULE_SERVICE, "end");
@@ -442,13 +477,14 @@ bool TimerProxy::ShowUidTimerMapInfo(int fd, const int64_t now)
 {
     TIME_HILOGD(TIME_MODULE_SERVICE, "start");
     std::lock_guard<std::mutex> lockProxy(uidTimersMutex_);
-    dprintf(fd, "current time %lld\n", now);
+    dprintf(fd, "current time %" PRId64 "\n", now);
     for (auto itTimerInfoMap = uidTimersMap_.begin(); itTimerInfoMap != uidTimersMap_.end(); ++itTimerInfoMap) {
-            dprintf(fd, " - uid = %lu\n", itTimerInfoMap->first);
+            dprintf(fd, " - appUid = %d\n", itTimerInfoMap->first);
         for (auto itTimerInfo = itTimerInfoMap->second.begin(); itTimerInfo != itTimerInfoMap->second.end();
             ++itTimerInfo) {
-            dprintf(fd, "   * timer id          = %llu\n", itTimerInfo->second->id);
-            dprintf(fd, "   * timer whenElapsed = %lld\n", itTimerInfo->second->whenElapsed.time_since_epoch().count());
+            dprintf(fd, "   * timer id          = %" PRIu64 "\n", itTimerInfo->second->id);
+            dprintf(fd, "   * timer whenElapsed = %" PRId64 "\n",
+                static_cast<int64_t>(itTimerInfo->second->whenElapsed.time_since_epoch().count()));
         }
     }
     TIME_HILOGD(TIME_MODULE_SERVICE, "end");
@@ -460,14 +496,14 @@ void TimerProxy::ShowAdjustTimerInfo(int fd)
     std::lock_guard<std::mutex> lockProxy(adjustMutex_);
     dprintf(fd, "show adjust timer");
     for (auto timerId : adjustTimers_) {
-        dprintf(fd, " * timer id            = %lu\n", timerId);
+        dprintf(fd, " * timer id            = %" PRIu64 "\n", timerId);
     }
 }
 
 bool TimerProxy::ShowProxyDelayTime(int fd)
 {
     TIME_HILOGD(TIME_MODULE_SERVICE, "start");
-    dprintf(fd, "proxy delay time:%lld ms\n", proxyDelayTime_);
+    dprintf(fd, "proxy delay time:%" PRId64 " ms\n", proxyDelayTime_);
     TIME_HILOGD(TIME_MODULE_SERVICE, "end");
     return true;
 }

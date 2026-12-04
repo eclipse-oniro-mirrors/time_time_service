@@ -34,12 +34,15 @@ ohos_shared_library("systemdatetime_ani") {
     "ability_runtime:wantagent_innerkits",
     "c_utils:utils",
     "hilog:libhilog",
+    "icu:shared_icuuc",
     "init:libbegetutil",
     "runtime_core:ani",
     "samgr:samgr_proxy",
     "ipc:ipc_single",
   ]
 
+  branch_protector_ret = "pac_ret"
+  stack_protector_ret = true
   sanitize = {
     boundary_sanitize = true
     ubsan = true

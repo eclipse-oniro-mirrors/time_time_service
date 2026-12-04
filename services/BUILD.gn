@@ -36,7 +36,7 @@ config("time_service_config") {
     "-fvisibility=hidden",
     "-ffunction-sections",
     "-fdata-sections",
-    "-Os",
+    "-Oz",
   ]
 }
 
@@ -64,7 +64,9 @@ ohos_source_set("timeservice_proxy") {
   external_deps = [
     "ability_base:configuration",
     "ability_runtime:wantagent_innerkits",
+    "c_utils:utils",
     "hilog:libhilog",
+    "icu:shared_icuuc",
     "ipc:ipc_single",
     "json:nlohmann_json_static",
     "resource_management:global_resmgr",
@@ -72,6 +74,7 @@ ohos_source_set("timeservice_proxy") {
     "bundle_framework:appexecfwk_core",
   ]
   branch_protector_ret = "pac_ret"
+  stack_protector_ret = true
   subsystem_name = "time"
   part_name = "time_service"
 }
@@ -88,7 +91,6 @@ ohos_shared_library("time_system_ability") {
     "time/src/ntp_trusted_time.cpp",
     "time/src/ntp_update_time.cpp",
     "time/src/simple_timer_info.cpp",
-    "time/src/sntp_client.cpp",
     "time/src/time_service_notify.cpp",
     "time/src/time_tick_notify.cpp",
     "time/src/time_zone_info.cpp",
@@ -98,6 +100,7 @@ ohos_shared_library("time_system_ability") {
     "timer/src/timer_info.cpp",
     "timer/src/timer_manager.cpp",
     "timer/src/timer_proxy.cpp",
+    "timer/src/timer_database_monitor.cpp",
   ]
 
   if (time_service_running_lock_optimize) {
@@ -113,6 +116,7 @@ ohos_shared_library("time_system_ability") {
 
   deps = [
     ":timeservice_interface",
+    "${api_path}:ntp_time_client_sources",
     "${time_utils_path}:time_utils",
   ]
   external_deps = [
@@ -124,6 +128,7 @@ ohos_shared_library("time_system_ability") {
     "common_event_service:cesfwk_innerkits",
     "hilog:libhilog",
     "hisysevent:libhisysevent",
+    "icu:shared_icuuc",
     "init:libbeget_proxy",
     "ipc:ipc_single",
     "safwk:system_ability_fwk",
@@ -131,6 +136,9 @@ ohos_shared_library("time_system_ability") {
     "os_account:authorization_innerkits",
     "bundle_framework:appexecfwk_core",
   ]
+  ldflags = [ "-Wl,--gc-sections" ]
+  version_script = "libtime_system_ability.map"
+
   defines = []
   if (time_service_debug_able) {
     defines += [ "DEBUG_ENABLE" ]
@@ -149,6 +157,10 @@ ohos_shared_library("time_system_ability") {
 
   if (!is_emulator && time_service_callback_autoboot_enable) {
     defines += [ "CALLBACK_AUTOBOOT_ENABLE" ]
+  }
+
+  if (time_service_disable_wakeup_alarm) {
+    defines += [ "DISABLE_WAKEUP_ALARM_ENABLE" ]
   }
 
   if (time_service_multi_account) {
@@ -180,6 +192,7 @@ ohos_shared_library("time_system_ability") {
   }
 
   branch_protector_ret = "pac_ret"
+  stack_protector_ret = true
   sanitize = {
     ubsan = true
     boundary_sanitize = true
@@ -203,7 +216,6 @@ ohos_static_library("time_system_ability_static") {
     "time/src/ntp_trusted_time.cpp",
     "time/src/ntp_update_time.cpp",
     "time/src/simple_timer_info.cpp",
-    "time/src/sntp_client.cpp",
     "time/src/time_service_notify.cpp",
     "time/src/time_tick_notify.cpp",
     "time/src/time_zone_info.cpp",
@@ -213,6 +225,7 @@ ohos_static_library("time_system_ability_static") {
     "timer/src/timer_info.cpp",
     "timer/src/timer_manager.cpp",
     "timer/src/timer_proxy.cpp",
+    "timer/src/timer_database_monitor.cpp",
   ]
 
   if (time_service_running_lock_optimize) {
@@ -229,6 +242,7 @@ ohos_static_library("time_system_ability_static") {
 
   deps = [
     ":timeservice_interface",
+    "${api_path}:ntp_time_client_sources",
     "${time_utils_path}:time_utils",
   ]
   external_deps = [
@@ -240,6 +254,7 @@ ohos_static_library("time_system_ability_static") {
     "common_event_service:cesfwk_innerkits",
     "hilog:libhilog",
     "hisysevent:libhisysevent",
+    "icu:shared_icuuc",
     "init:libbeget_proxy",
     "ipc:ipc_single",
     "safwk:system_ability_fwk",
@@ -272,6 +287,10 @@ ohos_static_library("time_system_ability_static") {
     defines += [ "CALLBACK_AUTOBOOT_ENABLE" ]
   }
 
+  if (time_service_disable_wakeup_alarm) {
+    defines += [ "DISABLE_WAKEUP_ALARM_ENABLE" ]
+  }
+
   if (time_service_multi_account) {
     defines += [ "MULTI_ACCOUNT_ENABLE" ]
     external_deps += [ "os_account:os_account_innerkits" ]
@@ -296,6 +315,7 @@ ohos_static_library("time_system_ability_static") {
   }
 
   branch_protector_ret = "pac_ret"
+  stack_protector_ret = true
   sanitize = {
     ubsan = true
     boundary_sanitize = true

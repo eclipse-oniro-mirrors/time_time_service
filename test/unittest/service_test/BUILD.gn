@@ -27,6 +27,8 @@ config("module_private_config") {
     "${time_service_path}/ipc/stub",
     "${time_service_path}/ipc/base",
     "${time_service_path}/timer/include",
+    "${time_service_path}/time/include/inner_api_include",
+    "${root_gen_dir}/base/time/time_service/services",
   ]
   cflags = [ "-fvisibility=hidden" ]
   cflags_cc = [ "-fvisibility-inlines-hidden" ]
@@ -41,7 +43,11 @@ module_output_path = "time_service/time_service/native"
 ohos_unittest("TimeServiceTimeTest") {
   module_out_path = module_output_path
 
-  sources = [ "src/time_service_time_test.cpp" ]
+  sources = [
+    "src/time_service_time_test.cpp",
+    "src/time_service_permission_branch_test.cpp",
+    "src/time_misc_branch_test.cpp",
+  ]
 
   configs = [ ":module_private_config" ]
 
@@ -67,6 +73,7 @@ ohos_unittest("TimeServiceTimeTest") {
     "ability_base:want",
     "ability_runtime:runtime",
     "ability_runtime:wantagent_innerkits",
+    "icu:shared_icuuc",
     "access_token:libaccesstoken_sdk",
     "access_token:libnativetoken",
     "access_token:libtoken_setproc",
@@ -97,7 +104,12 @@ ohos_unittest("TimeServiceTimeTest") {
 ohos_unittest("TimeServiceTimerTest") {
   module_out_path = module_output_path
 
-  sources = [ "src/time_service_timer_test.cpp" ]
+  sources = [
+    "src/time_service_timer_test.cpp",
+    "src/time_service_power_on_timer_test.cpp",
+    "src/timer_manager_deep_branch_test.cpp",
+    "src/timer_sa_branch_test.cpp",
+  ]
 
   configs = [ ":module_private_config" ]
 
@@ -123,6 +135,7 @@ ohos_unittest("TimeServiceTimerTest") {
     "ability_base:want",
     "ability_runtime:runtime",
     "ability_runtime:wantagent_innerkits",
+    "icu:shared_icuuc",
     "access_token:libaccesstoken_sdk",
     "access_token:libnativetoken",
     "access_token:libtoken_setproc",
@@ -161,12 +174,23 @@ ohos_unittest("TimeServiceTimerTest") {
 ohos_unittest("TimeClientTest") {
   module_out_path = module_output_path
 
-  sources = [ "src/time_client_test.cpp" ]
+  # Compile the client sources directly into the binary (same pattern as
+  # TimerDatabaseTest): all TimeServiceClient/TimerCallback symbols become
+  # local, so white-box cases (OnRemoteDied/UnsubscribeSA/lifecycle) do not
+  # depend on the so export surface trimmed by strict innerapi CI checks.
+  sources = [
+    "src/time_client_test.cpp",
+    "src/time_client_branch_test.cpp",
+    "${api_path}/src/time_service_client.cpp",
+    "${time_service_path}/time/src/itimer_info.cpp",
+    "${time_service_path}/time/src/timer_call_back.cpp",
+  ]
 
   configs = [ ":module_private_config" ]
 
   deps = [
-    "${api_path}:time_client",
+    "${api_path}:ntp_time_client_sources",
+    "${time_service_path}:timeservice_proxy",
     "${time_service_path}:time_system_ability_static",
   ]
   branch_protector_ret = "pac_ret"
@@ -180,6 +204,7 @@ ohos_unittest("TimeClientTest") {
     "ability_base:want",
     "ability_runtime:runtime",
     "ability_runtime:wantagent_innerkits",
+    "icu:shared_icuuc",
     "access_token:libaccesstoken_sdk",
     "access_token:libnativetoken",
     "access_token:libtoken_setproc",
@@ -198,7 +223,10 @@ ohos_unittest("TimeClientTest") {
 ohos_unittest("TimeDfxTest") {
   module_out_path = module_output_path
 
-  sources = [ "src/time_dfx_test.cpp" ]
+  sources = [
+    "src/time_dfx_test.cpp",
+    "src/time_dfx_cmd_dispatch_test.cpp",
+  ]
 
   configs = [ ":module_private_config" ]
 
@@ -217,6 +245,7 @@ ohos_unittest("TimeDfxTest") {
     "ability_base:want",
     "ability_runtime:runtime",
     "ability_runtime:wantagent_innerkits",
+    "icu:shared_icuuc",
     "access_token:libaccesstoken_sdk",
     "access_token:libnativetoken",
     "access_token:libtoken_setproc",
@@ -253,6 +282,7 @@ ohos_unittest("TimePermissionTest") {
     "ability_base:want",
     "ability_runtime:runtime",
     "ability_runtime:wantagent_innerkits",
+    "icu:shared_icuuc",
     "c_utils:utils",
     "googletest:gtest_main",
     "hilog:libhilog",
@@ -266,7 +296,10 @@ ohos_unittest("TimePermissionTest") {
 ohos_unittest("TimeProxyTest") {
   module_out_path = module_output_path
 
-  sources = [ "src/time_proxy_test.cpp" ]
+  sources = [
+    "src/time_proxy_test.cpp",
+    "src/timer_proxy_branch_test.cpp",
+  ]
 
   configs = [ ":module_private_config" ]
 
@@ -285,15 +318,18 @@ ohos_unittest("TimeProxyTest") {
     "ability_base:want",
     "ability_runtime:runtime",
     "ability_runtime:wantagent_innerkits",
+    "icu:shared_icuuc",
     "access_token:libaccesstoken_sdk",
     "access_token:libnativetoken",
     "access_token:libtoken_setproc",
     "c_utils:utils",
+    "cJSON:cjson",
     "common_event_service:cesfwk_innerkits",
     "googletest:gtest_main",
     "hilog:libhilog",
     "init:libbegetutil",
     "ipc:ipc_single",
+    "power_manager:powermgr_client",
     "safwk:system_ability_fwk",
     "samgr:samgr_proxy",
   ]
@@ -329,6 +365,7 @@ ohos_unittest("TimerAppStateObserverTest") {
     "ability_runtime:app_manager",
     "ability_runtime:runtime",
     "ability_runtime:wantagent_innerkits",
+    "icu:shared_icuuc",
     "c_utils:utils",
     "googletest:gtest_main",
     "hilog:libhilog",
@@ -369,6 +406,7 @@ ohos_unittest("TimerLockOptimizerTest") {
     "ability_runtime:app_manager",
     "ability_runtime:runtime",
     "ability_runtime:wantagent_innerkits",
+    "icu:shared_icuuc",
     "c_utils:utils",
     "googletest:gtest_main",
     "hilog:libhilog",
@@ -377,6 +415,57 @@ ohos_unittest("TimerLockOptimizerTest") {
     "safwk:system_ability_fwk",
     "samgr:samgr_proxy",
   ]
+}
+
+ohos_unittest("TimerDatabaseTest") {
+  module_out_path = module_output_path
+
+  sources = [
+    "src/timer_database_test.cpp",
+    "src/timer_database_branch_test.cpp",
+    "${time_service_path}/timer/src/timer_database.cpp",
+    "${time_service_path}/timer/src/timer_database_monitor.cpp",
+  ]
+
+  configs = [ ":module_private_config" ]
+
+  deps = [
+    "${api_path}:time_client",
+    "${time_service_path}:time_system_ability_static",
+  ]
+  branch_protector_ret = "pac_ret"
+  sanitize = {
+    cfi = true
+    cfi_cross_dso = true
+    debug = false
+  }
+  defines = []
+  external_deps = [
+    "ability_base:configuration",
+    "ability_base:want",
+    "ability_runtime:runtime",
+    "ability_runtime:wantagent_innerkits",
+    "icu:shared_icuuc",
+    "access_token:libaccesstoken_sdk",
+    "access_token:libnativetoken",
+    "access_token:libtoken_setproc",
+    "cJSON:cjson",
+    "c_utils:utils",
+    "googletest:gtest_main",
+    "hilog:libhilog",
+    "init:libbegetutil",
+    "ipc:ipc_single",
+    "power_manager:powermgr_client",
+    "safwk:system_ability_fwk",
+    "samgr:samgr_proxy",
+  ]
+  if (time_service_rdb_enable) {
+    defines += [ "RDB_ENABLE" ]
+    external_deps += [
+      "relational_store:native_dataability",
+      "relational_store:native_rdb",
+    ]
+  }
 }
 
 ohos_unittest("TimeGettimeUtilsTest") {
@@ -406,18 +495,142 @@ ohos_unittest("TimeGettimeUtilsTest") {
   ]
 }
 
+# Feasibility probe for linking the NTP engine via its exported dynamic
+# library (dashboard coverage lands on the so interface) instead of the static
+# source_set copy used by NtpTimeClientTest.
+ohos_unittest("NtpDynamicLinkTest") {
+  module_out_path = module_output_path
+
+  sources = [ "src/ntp_dynamic_link_test.cpp" ]
+
+  configs = [ ":module_private_config" ]
+
+  deps = [
+    "${api_path}:ntp_time_client",
+    "${time_utils_path}:time_utils",
+  ]
+
+  external_deps = [
+    "c_utils:utils",
+    "googletest:gtest_main",
+    "hilog:libhilog",
+  ]
+}
+
+# Recovered basic-surface suite (file landed in 9a7a229 but was never wired to
+# a target). Same client-static pattern as TimeClientTest: TimeServiceClient
+# sources compiled directly into the binary plus the SA static lib, so the IPC
+# entry points and the white-box service logic are exercised in-process.
+ohos_unittest("TimeServiceBasicTest") {
+  module_out_path = module_output_path
+
+  sources = [
+    "src/time_service_basic_test.cpp",
+    "${api_path}/src/time_service_client.cpp",
+    "${time_service_path}/time/src/itimer_info.cpp",
+    "${time_service_path}/time/src/timer_call_back.cpp",
+  ]
+
+  configs = [ ":module_private_config" ]
+
+  deps = [
+    "${api_path}:ntp_time_client_sources",
+    "${time_service_path}:timeservice_proxy",
+    "${time_service_path}:time_system_ability_static",
+  ]
+
+  branch_protector_ret = "pac_ret"
+  sanitize = {
+    cfi = true
+    cfi_cross_dso = true
+    debug = false
+  }
+
+  external_deps = [
+    "ability_base:configuration",
+    "ability_base:want",
+    "ability_runtime:runtime",
+    "ability_runtime:wantagent_innerkits",
+    "icu:shared_icuuc",
+    "access_token:libaccesstoken_sdk",
+    "access_token:libnativetoken",
+    "access_token:libtoken_setproc",
+    "bundle_framework:appexecfwk_core",
+    "c_utils:utils",
+    "cJSON:cjson",
+    "common_event_service:cesfwk_innerkits",
+    "googletest:gtest_main",
+    "hilog:libhilog",
+    "init:libbegetutil",
+    "ipc:ipc_single",
+    "power_manager:powermgr_client",
+    "safwk:system_ability_fwk",
+    "samgr:samgr_proxy",
+  ]
+}
+
+ohos_unittest("NtpTimeClientTest") {
+  module_out_path = module_output_path
+
+  sources = [ "src/ntp_time_client_test.cpp" ]
+
+  configs = [ ":module_private_config" ]
+
+  deps = [
+    "${api_path}:time_client",
+    "${time_service_path}:time_system_ability_static",
+  ]
+  branch_protector_ret = "pac_ret"
+  sanitize = {
+    cfi = true
+    cfi_cross_dso = true
+    debug = false
+  }
+  external_deps = [
+    "ability_base:configuration",
+    "ability_base:want",
+    "ability_runtime:runtime",
+    "ability_runtime:wantagent_innerkits",
+    "icu:shared_icuuc",
+    "access_token:libaccesstoken_sdk",
+    "access_token:libnativetoken",
+    "access_token:libtoken_setproc",
+    "cJSON:cjson",
+    "c_utils:utils",
+    "common_event_service:cesfwk_innerkits",
+    "googletest:gtest_main",
+    "hilog:libhilog",
+    "init:libbegetutil",
+    "ipc:ipc_single",
+    "power_manager:powermgr_client",
+    "safwk:system_ability_fwk",
+    "samgr:samgr_proxy",
+  ]
+  defines = []
+  if (time_service_rdb_enable) {
+    defines += [ "RDB_ENABLE" ]
+    external_deps += [
+      "relational_store:native_dataability",
+      "relational_store:native_rdb",
+    ]
+  }
+}
+
 group("unittest") {
   testonly = true
 
   deps = [
+    ":NtpTimeClientTest",
     ":TimeClientTest",
     ":TimeDfxTest",
     ":TimeGettimeUtilsTest",
     ":TimePermissionTest",
     ":TimeProxyTest",
+    ":TimeServiceBasicTest",
     ":TimeServiceTimeTest",
     ":TimeServiceTimerTest",
     ":TimerAppStateObserverTest",
+    ":TimerDatabaseTest",
     ":TimerLockOptimizerTest",
   ]
 }

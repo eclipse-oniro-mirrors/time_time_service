@@ -84,6 +84,7 @@ public:
     int32_t GetNtpTimeMs(int64_t &time) override;
     int32_t GetRealTimeMs(int64_t &time) override;
     int32_t SetAdjustPolicy(const std::unordered_map<std::string, uint32_t> &policyMap) override;
+    int32_t SetPowerOnTimerEnabled(const std::string &name, bool enable) override;
     #ifdef HIDUMPER_ENABLE
     int Dump(int fd, const std::vector<std::u16string> &args) override;
     void DumpAllTimeInfo(int fd, const std::vector<std::string> &input);
@@ -120,6 +121,7 @@ private:
     int32_t CheckTimerPara(const DatabaseType type, const TimerPara &paras);
     bool GetTimeByClockId(clockid_t clockId, struct timespec &tv);
     int SetRtcTime(time_t sec);
+    int WriteRtcTime(FILE *fd, const struct tm &tm);
     bool CheckRtc(const std::string &rtcPath, uint64_t rtcId);
     int GetWallClockRtcId();
     void RegisterRSSDeathCallback();
@@ -132,6 +134,7 @@ private:
     #ifdef RDB_ENABLE
     void CjsonIntoDatabase(cJSON* resultSet, bool autoRestore, const std::string &table);
     void RecoverTimerInner(std::shared_ptr<OHOS::NativeRdb::ResultSet> resultSet, bool autoRestore);
+    void RecoverTimerFromDb(const std::string &tableName, bool autoRestore);
     #else
     void RecoverTimerInnerCjson(cJSON* resultSet, bool autoRestore, std::string tableName);
     #endif
@@ -139,14 +142,14 @@ private:
     void RegisterPowerStateListener();
     #ifndef CALLBACK_AUTOBOOT_ENABLE
     void SetAutoReboot();
+    void ArmPowerOffTimer(uint64_t triggerTime, int64_t currentTime);
     #endif
     #endif
 
     ServiceRunningState state_;
-    static std::mutex instanceLock_;
-    static sptr<TimeSystemAbility> instance_;
     const int rtcId;
     sptr<RSSSaDeathRecipient> deathRecipient_ {};
+    std::mutex rssDeathLock_;
 };
 } // namespace MiscServices
 } // namespace OHOS

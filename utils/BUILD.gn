@@ -33,6 +33,7 @@ ohos_source_set("time_utils") {
 
   sources = [
     "${time_service_path}/time_permission.cpp",
+    "${time_utils_path}/native/src/identity.cpp",
     "${time_utils_path}/native/src/time_common.cpp",
     "${time_utils_path}/native/src/time_file_utils.cpp",
     "${time_utils_path}/native/src/time_xcollie.cpp",
@@ -57,6 +58,7 @@ ohos_source_set("time_utils") {
   }
 
   branch_protector_ret = "pac_ret"
+  stack_protector_ret = true
   sanitize = {
     integer_overflow = true
     ubsan = true
