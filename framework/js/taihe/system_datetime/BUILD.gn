@@ -28,6 +28,7 @@ copy_taihe_idl("copy_systemdatetime") {
 ohos_taihe("run_taihe") {
   taihe_generated_file_path = "${taihe_generated_file_path_datetime}"
   deps = [ ":copy_systemdatetime" ]
+  use_ats = true
   outputs = [
     "$taihe_generated_file_path/src/ohos.time_service.systemDateTime.ani.cpp",
     "$taihe_generated_file_path/src/ohos.time_service.systemDateTime.abi.c",
@@ -85,7 +86,7 @@ taihe_shared_library("systemdatetime_taihe_native") {
 
 generate_static_abc("systemdatetime_abc") {
   base_url = "${taihe_generated_file_path_datetime}"
-  files = [ "${taihe_generated_file_path_datetime}/@ohos.systemDateTime.ets" ]
+  files = [ "${taihe_generated_file_path_datetime}/@ohos.systemDateTime.ats" ]
   is_boot_abc = "True"
   device_dst_file = "/system/framework/systemdatetime_abc.abc"
   dependencies = [ ":run_taihe" ]
