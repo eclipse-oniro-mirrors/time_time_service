@@ -930,7 +930,7 @@ describe('SystemDateTimeGetTest', function () {
      * @tc.desc: 验证系统时间回退后 getTime 反映新值（毫秒位回退即接受，无需保持递增）
      * @tc.precon: SystemDateTime service is available with date set permission
      * @tc.step: 1. 调用 getTime(false) 记录 msBefore
-     *           2. 通过 setDate 将系统时间回退到 2022-2-1
+     *           2. 通过 setDate 将系统时间回退 1 分钟（相对 msBefore，避免依赖设备当前时钟状态）
      *           3. 再次调用 getTime(false) 记录 msAfter
      *           4. 验证 msAfter < msBefore（回退被反映）
      * @tc.expect: 时间回退后 getTime 返回更小的毫秒值
@@ -943,7 +943,12 @@ describe('SystemDateTimeGetTest', function () {
     it('testGetTime007', 0, async function (done) {
         console.log("testGetTime007 start");
         const msBefore = systemDateTime.getTime(false);
-        const pastDate = new Date(2022, 1, 1);
+        // Roll the clock back relative to the just-read value instead of a fixed
+        // past date (2022-2-1): other test files in this HAP may have already set
+        // the system clock before 2022 (e.g. SystemDateTimeSet/SystemTimeSet leave
+        // it at 1973 via setTime(123235423411)), which would make the rollback go
+        // forward and break the assertion.
+        const pastDate = new Date(msBefore - 60 * 1000);
         await systemDateTime.setDate(pastDate);
         const msAfter = systemDateTime.getTime(false);
         console.log(`msBefore=${msBefore}, msAfter=${msAfter}`);
