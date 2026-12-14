@@ -20,5 +20,6 @@ group("fuzztest") {
     "timeipc_fuzzer:fuzztest",
     "timemanager_fuzzer:fuzztest",
     "timeservice_fuzzer:fuzztest",
+    "timeserviceclient_fuzzer:fuzztest",
   ]
 }

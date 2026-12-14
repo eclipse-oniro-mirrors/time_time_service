@@ -145,7 +145,8 @@
         "//base/time/time_service/test/fuzztest/timemanager_fuzzer/timetimercombo_fuzzer:fuzztest",
         "//base/time/time_service/test/fuzztest/timemanager_fuzzer/timeclientapi_fuzzer:fuzztest",
         "//base/time/time_service/test/fuzztest/timemanager_fuzzer/timedatetimezone_fuzzer:fuzztest",
-        "//base/time/time_service/test/fuzztest/timeipc_fuzzer:fuzztest"
+        "//base/time/time_service/test/fuzztest/timeipc_fuzzer:fuzztest",
+        "//base/time/time_service/test/fuzztest/timeserviceclient_fuzzer:fuzztest"
       ]
     }
   }
