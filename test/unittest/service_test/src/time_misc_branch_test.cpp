@@ -536,11 +536,11 @@ HWTEST_F(TimeMiscBranchTest, RecoverTimerWithData001, TestSize.Level1)
 // pthread_getcpuclockid branches inside the instrumented process.
 // ---------------------------------------------------------------------------
 /**
-* @tc.name: GetWallTimeMsDirect001
-* @tc.desc: In-process GetWallTimeMs returns E_TIME_OK with a valid time
+* @tc.name: GetRealTimeMsDirect001
+* @tc.desc: In-process GetRealTimeMs returns E_TIME_OK with a calibrated time, or E_TIME_NTP_NOT_UPDATE
 * @tc.precon: None
-* @tc.step: 1. Call TimeSystemAbility::GetWallTimeMs directly
-* @tc.expect: Returns E_TIME_OK with a non-negative time
+* @tc.step: 1. Call TimeSystemAbility::GetRealTimeMs directly
+* @tc.expect: E_TIME_OK with a non-negative time when NTP is synced, otherwise E_TIME_NTP_NOT_UPDATE
 * @tc.type: FUNC
 * @tc.require:
 * @tc.level: level1
@@ -560,11 +560,11 @@ HWTEST_F(TimeMiscBranchTest, GetRealTimeMsDirect001, TestSize.Level1)
 }
 
 /**
-* @tc.name: GetWallTimeNsDirect001
-* @tc.desc: In-process GetWallTimeNs returns E_TIME_OK with a valid time
+* @tc.name: GetNtpTimeMsDirect001
+* @tc.desc: In-process GetNtpTimeMs returns E_TIME_OK with a valid time, or E_TIME_NTP_UPDATE_FAILED
 * @tc.precon: None
-* @tc.step: 1. Call TimeSystemAbility::GetWallTimeNs directly
-* @tc.expect: Returns E_TIME_OK
+* @tc.step: 1. Call TimeSystemAbility::GetNtpTimeMs directly
+* @tc.expect: E_TIME_OK with a non-negative time when NTP is synced, otherwise E_TIME_NTP_UPDATE_FAILED
 * @tc.type: FUNC
 * @tc.require:
 * @tc.level: level1
@@ -573,16 +573,22 @@ HWTEST_F(TimeMiscBranchTest, GetNtpTimeMsDirect001, TestSize.Level1)
 {
     int64_t time = 0;
     auto ret = TimeSystemAbility::GetInstance()->GetNtpTimeMs(time);
-    EXPECT_EQ(ret, E_TIME_OK);
-    EXPECT_GE(time, 0);
+    // GetNtpTime depends on the NTP sync state of the device: with a valid
+    // NTP time it returns E_TIME_OK; without a successful sync it returns
+    // E_TIME_NTP_UPDATE_FAILED. Both are valid outcomes.
+    if (ret == E_TIME_OK) {
+        EXPECT_GE(time, 0);
+    } else {
+        EXPECT_EQ(ret, E_TIME_NTP_UPDATE_FAILED);
+    }
 }
 
 /**
-* @tc.name: GetBootTimeMsDirect001
-* @tc.desc: In-process GetBootTimeMs returns E_TIME_OK with a valid time
+* @tc.name: GetTimeByClockIdMonotonic001
+* @tc.desc: In-process GetTimeByClockId with CLOCK_MONOTONIC returns true with a valid time
 * @tc.precon: None
-* @tc.step: 1. Call TimeSystemAbility::GetBootTimeMs directly
-* @tc.expect: Returns E_TIME_OK
+* @tc.step: 1. Call TimeSystemAbility::GetTimeByClockId with CLOCK_MONOTONIC
+* @tc.expect: Returns true with a non-negative tv_sec
 * @tc.type: FUNC
 * @tc.require:
 * @tc.level: level1
@@ -596,11 +602,11 @@ HWTEST_F(TimeMiscBranchTest, GetTimeByClockIdMonotonic001, TestSize.Level1)
 }
 
 /**
-* @tc.name: GetBootTimeNsDirect001
-* @tc.desc: In-process GetBootTimeNs returns E_TIME_OK with a valid time
+* @tc.name: GetTimeByClockIdRealtime001
+* @tc.desc: In-process GetTimeByClockId with CLOCK_REALTIME returns true with a valid time
 * @tc.precon: None
-* @tc.step: 1. Call TimeSystemAbility::GetBootTimeNs directly
-* @tc.expect: Returns E_TIME_OK
+* @tc.step: 1. Call TimeSystemAbility::GetTimeByClockId with CLOCK_REALTIME
+* @tc.expect: Returns true with a non-negative tv_sec
 * @tc.type: FUNC
 * @tc.require:
 * @tc.level: level1
@@ -614,11 +620,11 @@ HWTEST_F(TimeMiscBranchTest, GetTimeByClockIdRealtime001, TestSize.Level1)
 }
 
 /**
-* @tc.name: GetMonotonicTimeMsDirect001
-* @tc.desc: In-process GetMonotonicTimeMs returns E_TIME_OK with a valid time
+* @tc.name: GetTimeByClockIdBoottime001
+* @tc.desc: In-process GetTimeByClockId with CLOCK_BOOTTIME returns true with a valid time
 * @tc.precon: None
-* @tc.step: 1. Call TimeSystemAbility::GetMonotonicTimeMs directly
-* @tc.expect: Returns E_TIME_OK
+* @tc.step: 1. Call TimeSystemAbility::GetTimeByClockId with CLOCK_BOOTTIME
+* @tc.expect: Returns true with a non-negative tv_sec
 * @tc.type: FUNC
 * @tc.require:
 * @tc.level: level1
@@ -632,11 +638,11 @@ HWTEST_F(TimeMiscBranchTest, GetTimeByClockIdBoottime001, TestSize.Level1)
 }
 
 /**
-* @tc.name: GetMonotonicTimeNsDirect001
-* @tc.desc: In-process GetMonotonicTimeNs returns E_TIME_OK with a valid time
+* @tc.name: GetTimeZoneDirect001
+* @tc.desc: In-process GetTimeZone returns E_TIME_OK with a non-empty timezone id
 * @tc.precon: None
-* @tc.step: 1. Call TimeSystemAbility::GetMonotonicTimeNs directly
-* @tc.expect: Returns E_TIME_OK
+* @tc.step: 1. Call TimeSystemAbility::GetTimeZone directly
+* @tc.expect: Returns E_TIME_OK with a non-empty timezone id
 * @tc.type: FUNC
 * @tc.require:
 * @tc.level: level1
