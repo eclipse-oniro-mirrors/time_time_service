@@ -50,17 +50,15 @@ void ITimerInfoInstance::Call(napi_env env, void *data)
     };
     auto ret = napi_send_event(env, task, napi_eprio_immediate, "time:systemTimer.createTimer");
     if (ret != 0) {
-        // The task will never run, so release the reference here just like the
-        // success path does inside the task. napi_delete_reference itself has no
-        // JS-thread requirement, but napi_closing means the engine is already being
-        // torn down; touching the env then may crash (see ~ArkNativeReference), so
-        // in that case only release the heap object owned by this module and leave
-        // the reference to the engine teardown.
+        // The task will never run. Only release the heap object owned by this
+        // module and leave the reference to the engine teardown. Deleting the
+        // reference on this thread is forbidden: this path can run on a
+        // non-JS thread (e.g. FFRT/binder), and napi_delete_reference on a
+        // foreign thread corrupts the engine's global handle list (SIGABRT
+        // when multi-thread check is enabled). A leaked reference is a
+        // controlled, non-fatal outcome; see issue 1221-crash.
         auto *callback = static_cast<CallbackInfo *>(data);
         if (callback != nullptr) {
-            if (ret != napi_closing) {
-                napi_delete_reference(callback->env, callback->ref);
-            }
             delete callback;
         }
         TIME_HILOGE(TIME_MODULE_JS_NAPI, "napi_send_event failed retCode:%{public}d", ret);
